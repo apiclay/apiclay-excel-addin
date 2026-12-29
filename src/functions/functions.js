@@ -54,6 +54,8 @@
   };
 
   var HTTP_METHOD_RE = /^[A-Za-z-]+$/;
+  var TEXT_CONTENT_TYPE_RE = /^(?:text\/|application\/(?:json|xml|javascript|ecmascript|x-ndjson|xhtml\+xml|csv|x-www-form-urlencoded)|image\/svg\+xml)/i;
+  var STRUCTURED_SUFFIX_RE = /^application\/[a-z0-9.+-]+\+(?:json|xml)$/i;
 
   function normalizeRoute(raw) {
     if (typeof raw !== "string") {
@@ -192,6 +194,65 @@
     return trimmed;
   }
 
+  function validateOwnProxyHost(rawHost) {
+    var host = String(rawHost === undefined || rawHost === null ? "" : rawHost).trim();
+    if (!host) {
+      throw new Error("Proxy host and port is required (for example, proxy.example.com:8080).");
+    }
+    if (/[\s\x00-\x1f\x7f]/.test(host)) {
+      throw new Error("Proxy host and port must not contain spaces or control characters.");
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(host) || host.indexOf("@") !== -1 || host.indexOf("/") !== -1) {
+      throw new Error("Enter only host:port for Proxy host and port (omit http://, username, and password).");
+    }
+    var lastColon = host.lastIndexOf(":");
+    if (lastColon <= 0 || lastColon === host.length - 1) {
+      throw new Error("Proxy host and port must be in host:port format (for example, proxy.example.com:8080).");
+    }
+    var hostPart = host.slice(0, lastColon);
+    var portPart = host.slice(lastColon + 1);
+    if (!/^\d{1,5}$/.test(portPart)) {
+      throw new Error("Proxy port must be a number between 1 and 65535.");
+    }
+    var portNum = parseInt(portPart, 10);
+    if (isNaN(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error("Proxy port must be between 1 and 65535.");
+    }
+    if (hostPart.indexOf(":") !== -1 && !(hostPart.charAt(0) === "[" && hostPart.charAt(hostPart.length - 1) === "]")) {
+      throw new Error("Wrap IPv6 proxy hosts in brackets (for example, [::1]:8080).");
+    }
+    return host;
+  }
+
+  function getProxySummary(raw) {
+    var parsed;
+    try {
+      parsed = JSON.parse(raw || DEFAULT_PROXY_CONFIG);
+    } catch (_) {
+      parsed = JSON.parse(DEFAULT_PROXY_CONFIG);
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.hostname) {
+      return {
+        mode: "own",
+        poolType: "residential",
+        country: "US",
+        capBytes: 2000000,
+        hostname: String(parsed.hostname || ""),
+        username: String(parsed.username || ""),
+        passwordSet: Boolean(parsed.password),
+      };
+    }
+    return {
+      mode: "apiclay",
+      poolType: String((parsed && parsed.apiclay) || "residential"),
+      country: String((parsed && parsed.country) || "US"),
+      capBytes: parsed && parsed.cap_bytes !== undefined && parsed.cap_bytes !== null ? Number(parsed.cap_bytes) : 2000000,
+      hostname: "",
+      username: "",
+      passwordSet: false,
+    };
+  }
+
   function validateProxyConfig(raw) {
     if (!raw || typeof raw !== "string" || !raw.trim()) {
       return DEFAULT_PROXY_CONFIG;
@@ -200,14 +261,17 @@
     try {
       parsed = JSON.parse(raw);
     } catch (_) {
-      throw new Error("X-Proxy-Config must be valid JSON.");
+      throw new Error("Proxy config must be valid JSON.");
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("X-Proxy-Config must be a JSON object.");
+      throw new Error("Proxy config must be a JSON object.");
+    }
+    if (parsed.hostname !== undefined) {
+      parsed.hostname = validateOwnProxyHost(parsed.hostname);
     }
     var serialized = JSON.stringify(parsed);
     if (/[\r\n\x00]/.test(serialized)) {
-      throw new Error("X-Proxy-Config contains invalid header control characters.");
+      throw new Error("Proxy config contains invalid header control characters.");
     }
     return serialized;
   }
@@ -236,7 +300,22 @@
       }
       return apiOut;
     }
+    if (parsed.hostname) {
+      var ownUser = String(parsed.username || "").trim();
+      var ownPass = String(parsed.password || "");
+      if (!ownUser || !ownPass) {
+        throw new Error("Own-proxy bulk Webset Extract requires both a non-empty proxy username and password.");
+      }
+    }
     return parsed;
+  }
+
+  function proxyCacheFingerprint(proxyJson) {
+    var s = getProxySummary(proxyJson);
+    if (s.mode === "own") {
+      return "own|" + String(s.hostname || "").toLowerCase() + "|" + String(s.username || "") + "|" + (s.passwordSet ? "1" : "0");
+    }
+    return "apiclay|" + String(s.poolType || "") + "|" + String(s.country || "") + "|" + String(s.capBytes || "");
   }
 
   function maskKey(key) {
@@ -330,18 +409,91 @@
     return truncateForExcel(JSON.stringify(val));
   }
 
-  function formatHttpError(status, text) {
+  function isTextContentType(contentType) {
+    if (!contentType || typeof contentType !== "string") return true;
+    var base = contentType.split(";")[0].trim().toLowerCase();
+    if (!base) return true;
+    return TEXT_CONTENT_TYPE_RE.test(base) || STRUCTURED_SUFFIX_RE.test(base);
+  }
+
+  function getResponseHeader(res, headerName) {
+    if (!res || !res.headers || !headerName) return "";
+    var target = String(headerName).toLowerCase();
+    if (typeof res.headers.get === "function") {
+      return String(res.headers.get(target) || "");
+    }
+    var keys = Object.keys(res.headers);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() === target) {
+        return String(res.headers[keys[i]] || "");
+      }
+    }
+    return "";
+  }
+
+  function getContentTypeHeader(res) {
+    return getResponseHeader(res, "content-type");
+  }
+
+  async function readBinaryNotice(res, contentType) {
+    var base = String(contentType || "application/octet-stream").split(";")[0].trim().toLowerCase() || "application/octet-stream";
+    var rawLen = getResponseHeader(res, "content-length").trim();
+    var parsedLen = rawLen !== "" ? Number(rawLen) : NaN;
+    var size = Number.isFinite(parsedLen) && parsedLen > 0 ? Math.floor(parsedLen) : 0;
+    if (res && res.body && typeof res.body.cancel === "function") {
+      try {
+        await res.body.cancel();
+      } catch (_) {
+        // Ignore cancel errors on already-closed streams
+      }
+    }
+    return "[Binary response (" + base + (size > 0 ? ", " + size + " bytes" : "") + ") cannot be displayed in a spreadsheet cell]";
+  }
+
+  function formatIsoTimestamp(epochSeconds) {
+    if (epochSeconds === undefined || epochSeconds === null || epochSeconds === "") return "";
+    var n = Number(epochSeconds);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    var ms = n < 1e12 ? n * 1000 : n;
+    if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return "";
+    var d = new Date(ms);
+    return isNaN(d.getTime()) ? "" : d.toISOString();
+  }
+
+  function formatHttpError(status, text, isCalledApi) {
     var detail = "";
+    var ownCode = "";
     try {
       var parsed = JSON.parse(text);
       if (parsed && typeof parsed === "object") {
         detail = parsed.message || parsed.error || parsed.code || "";
+        if (typeof parsed.code === "string" && parsed.code === parsed.error) {
+          ownCode = parsed.code;
+        }
       }
     } catch (_) {
       detail = String(text || "").slice(0, 200);
     }
-    if (status === 401 || status === 403) {
+    if (isCalledApi) {
+      if (ownCode === "AUTH_FAILED") {
+        return "ApiClay auth error (" + status + "): " + (detail || "check your API key in the ApiClay task pane.");
+      }
+      if (ownCode === "INSUFFICIENT_BALANCE") {
+        return "ApiClay credits exhausted (402). Add credits at https://apiclay.com/dashboard/credits.";
+      }
+      if (ownCode === "RATE_LIMIT_REACHED") {
+        return "ApiClay rate limit reached (429): " + (detail || "retry shortly.");
+      }
+      if (status === 401 || status === 402 || status === 403 || status === 429) {
+        return "The called API returned HTTP " + status + (detail ? ": " + detail : "") + ". This error came from the upstream API, not your ApiClay account.";
+      }
+      return "The called API returned HTTP " + status + (detail ? ": " + detail : "");
+    }
+    if (status === 401 || (status === 403 && ownCode === "AUTH_FAILED")) {
       return "ApiClay auth error (" + status + "): " + (detail || "check your API key in the ApiClay task pane.");
+    }
+    if (status === 403) {
+      return "ApiClay HTTP 403" + (detail ? ": " + detail : ": access denied");
     }
     if (status === 402) {
       return "ApiClay credits exhausted (402). Add credits at https://apiclay.com/dashboard/credits.";
@@ -444,17 +596,75 @@
     async function getApiKeyStatus() {
       var key = await storage.getItem(STORAGE_KEY_API_KEY);
       var proxy = (await storage.getItem(STORAGE_KEY_PROXY)) || DEFAULT_PROXY_CONFIG;
+      var summary = getProxySummary(proxy);
       return {
         configured: Boolean(key),
         maskedKey: maskKey(key || ""),
-        proxyConfig: proxy,
+        proxyConfig: summary.mode === "own" ? "" : proxy,
+        proxySummary: summary,
       };
     }
 
     async function setProxyConfig(proxyJson) {
       var normalized = validateProxyConfig(proxyJson);
       await storage.setItem(STORAGE_KEY_PROXY, normalized);
-      return { proxyConfig: normalized };
+      clearCache();
+      var summary = getProxySummary(normalized);
+      return {
+        proxyConfig: summary.mode === "own" ? "" : normalized,
+        proxySummary: summary,
+      };
+    }
+
+    async function saveProxySettings(options) {
+      options = options || {};
+      var mode = String(options.mode || "apiclay").trim().toLowerCase();
+      var payload;
+      if (mode === "own") {
+        var host = validateOwnProxyHost(options.hostname);
+        var username = String(options.username === undefined || options.username === null ? "" : options.username).trim();
+        if (/[\r\n\x00-\x1f\x7f]/.test(username)) {
+          throw new Error("Proxy username must not contain control characters.");
+        }
+        var suppliedPassword = options.password === undefined || options.password === null ? "" : String(options.password);
+        if (/[\r\n\x00]/.test(suppliedPassword)) {
+          throw new Error("Proxy password contains invalid characters.");
+        }
+        var finalPassword = suppliedPassword;
+        if (!finalPassword && !options.clearPassword) {
+          var prevRaw = await storage.getItem(STORAGE_KEY_PROXY);
+          if (prevRaw) {
+            try {
+              var prev = JSON.parse(prevRaw);
+              if (prev && typeof prev === "object" && prev.hostname && String(prev.hostname).trim().toLowerCase() === host.toLowerCase() && prev.password) {
+                finalPassword = String(prev.password);
+              }
+            } catch (_) {
+              // Ignore malformed prior config
+            }
+          }
+        }
+        payload = { hostname: host, username: username, password: finalPassword };
+      } else {
+        var poolType = validateHeaderValue(String(options.poolType || "residential").trim().toLowerCase(), "proxy pool");
+        var country = String(options.country === undefined || options.country === null ? "US" : options.country).trim().toUpperCase();
+        if (country && /[\s\r\n\x00-\x1f\x7f]/.test(country)) {
+          throw new Error("Proxy country must not contain spaces or control characters.");
+        }
+        payload = { apiclay: poolType };
+        if (country) payload.country = country;
+        if (options.capBytes !== undefined && options.capBytes !== null && String(options.capBytes).trim() !== "") {
+          var capNum = Number(options.capBytes);
+          if (!Number.isFinite(capNum) || capNum <= 0) {
+            throw new Error("Max proxy bytes must be a positive number.");
+          }
+          payload.cap_bytes = Math.floor(capNum);
+        }
+      }
+      var normalized = validateProxyConfig(JSON.stringify(payload));
+      await storage.setItem(STORAGE_KEY_PROXY, normalized);
+      clearCache();
+      return { proxySummary: getProxySummary(normalized) };
     }
 
     async function requireApiKey() {
@@ -555,36 +765,66 @@
       return data;
     }
 
-    async function call(route, paramsJson, fieldPath) {
+    async function call(route, paramsJson, fieldPath, options) {
+      var opts = options && typeof options === "object" ? options : {};
+      var asyncMode = opts.asyncMode === true;
       var cleanRoute = normalizeRoute(route);
       var qs = serializeQuery(paramsJson);
       var url = BASE_URL + "/v1/api/" + cleanRoute + (qs ? "?" + qs : "");
       var cacheKey = "call:" + url;
 
-      var payload = cacheGet(cacheKey);
+      var payload = asyncMode ? null : cacheGet(cacheKey);
       if (payload === null) {
         var apiKey = await requireApiKey();
+        var reqHeaders = {
+          Authorization: "Bearer " + apiKey,
+          Accept: "application/json, text/plain;q=0.9",
+        };
+        if (asyncMode) {
+          reqHeaders["X-ApiClay-Async"] = "true";
+        }
         var res = await fetchImpl(url, {
           method: "GET",
-          headers: {
-            Authorization: "Bearer " + apiKey,
-            Accept: "application/json, text/plain;q=0.9",
-          },
+          headers: reqHeaders,
         });
-        var text = await res.text();
+        var contentType = getContentTypeHeader(res);
         if (!res.ok) {
-          throw new Error(formatHttpError(res.status, text));
+          throw new Error(formatHttpError(res.status, await res.text(), true));
         }
+        if (!isTextContentType(contentType)) {
+          return await readBinaryNotice(res, contentType);
+        }
+        var text = await res.text();
         try {
           payload = JSON.parse(text);
         } catch (_) {
           payload = text;
         }
-        cacheSet(cacheKey, payload);
+        if (!asyncMode) {
+          cacheSet(cacheKey, payload);
+        }
       }
 
       var extracted = extractFieldPath(payload, fieldPath);
       return formatScalar(extracted);
+    }
+
+    async function getAsyncRun(runId) {
+      var id = validateBridgeId(runId, "runId");
+      return fetchV1Json("GET", "/v1/api/apiclay/runs/" + id, null, null);
+    }
+
+    async function cancelAsyncRun(runId) {
+      var id = validateBridgeId(runId, "runId");
+      return fetchV1Json("DELETE", "/v1/api/apiclay/runs/" + id, null, null);
+    }
+
+    async function approveAsyncRun(runId, payload) {
+      var id = validateBridgeId(runId, "runId");
+      if (payload !== undefined && (typeof payload !== "object" || payload === null || Array.isArray(payload))) {
+        throw new Error("Approval payload must be an object.");
+      }
+      return fetchV1Json("POST", "/v1/api/apiclay/runs/" + id + "/approve", payload || {}, null);
     }
 
     async function extract(url, format, renderMode) {
@@ -592,16 +832,16 @@
       var cleanFormat = validateHeaderValue(format ? String(format).trim().toLowerCase() : "markdown", "format");
       var cleanRender = validateHeaderValue(renderMode ? String(renderMode).trim().toLowerCase() : "auto", "renderMode");
 
+      var storedProxy = await storage.getItem(STORAGE_KEY_PROXY);
+      var proxyHeader = validateProxyConfig(storedProxy || DEFAULT_PROXY_CONFIG);
       var endpoint = BASE_URL + "/v1/api/apiclay/extract?url=" + encodeURIComponent(cleanUrl);
-      var cacheKey = "extract:" + cleanFormat + ":" + cleanRender + ":" + endpoint;
+      var cacheKey = "extract:" + cleanFormat + ":" + cleanRender + ":" + proxyCacheFingerprint(proxyHeader) + ":" + endpoint;
       var cached = cacheGet(cacheKey);
       if (cached !== null) {
         return truncateForExcel(cached);
       }
 
       var apiKey = await requireApiKey();
-      var storedProxy = await storage.getItem(STORAGE_KEY_PROXY);
-      var proxyHeader = validateProxyConfig(storedProxy || DEFAULT_PROXY_CONFIG);
 
       var res = await fetchImpl(endpoint, {
         method: "GET",
@@ -612,10 +852,14 @@
           "X-ApiClay-Render": cleanRender,
         },
       });
-      var text = await res.text();
+      var contentType = getContentTypeHeader(res);
       if (!res.ok) {
-        throw new Error(formatHttpError(res.status, text));
+        throw new Error(formatHttpError(res.status, await res.text(), false));
       }
+      if (!isTextContentType(contentType)) {
+        return await readBinaryNotice(res, contentType);
+      }
+      var text = await res.text();
       cacheSet(cacheKey, text);
       return truncateForExcel(text);
     }
@@ -679,10 +923,35 @@
       return rows;
     }
 
-    async function getAccountStatus(tz, includeAnalytics) {
+    async function getAccountStatus(tz, includeAnalytics, days, startDate) {
       var params = {};
+      if (tz && typeof tz === "object" && !Array.isArray(tz)) {
+        var opts = tz;
+        tz = opts.tz;
+        includeAnalytics = opts.includeAnalytics !== undefined ? opts.includeAnalytics : opts.include_analytics;
+        days = opts.days;
+        startDate = opts.startDate !== undefined ? opts.startDate : opts.start_date;
+      }
       if (tz && String(tz).trim()) params.tz = String(tz).trim();
       if (includeAnalytics) params.include_analytics = "1";
+      if (days !== undefined && days !== null && days !== "") {
+        if (typeof days === "boolean" || !Number.isInteger(Number(days)) || Number(days) < 1 || Number(days) > 7) {
+          throw new Error("days must be an integer between 1 and 7.");
+        }
+        params.days = Number(days);
+      }
+      if (startDate !== undefined && startDate !== null && String(startDate).trim()) {
+        var rawDate = String(startDate).trim();
+        if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(rawDate)) {
+          throw new Error("startDate must be in YYYY-MM-DD format.");
+        }
+        var cleanDate = rawDate.slice(0, 10);
+        var parsedDate = new Date(cleanDate + "T00:00:00Z");
+        if (isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== cleanDate) {
+          throw new Error("startDate must be a valid calendar date in YYYY-MM-DD format.");
+        }
+        params.start_date = cleanDate;
+      }
       var qs = serializeQuery(params);
       return fetchV1Json("GET", "/v1/account/status" + (qs ? "?" + qs : ""), null, null);
     }
@@ -696,7 +965,7 @@
       return fetchV1Json("GET", "/v1/pricing/catalog", null, "pricing:catalog");
     }
 
-    // ── Native /v1/websets bulk enrichment ─────────────────────────────────
+    // -- Native /v1/websets bulk enrichment ---------------------------------
 
     async function createWebset(payload) {
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -735,19 +1004,179 @@
       return fetchV1Json("GET", "/v1/websets/" + id + "/rows?" + serializeQuery({ offset: off, limit: lim }), null, null);
     }
 
+    async function exportWebset(websetId, format) {
+      var id = validateBridgeId(websetId, "websetId");
+      var fmt = String(format || "csv").trim().toLowerCase();
+      if (fmt !== "csv" && fmt !== "jsonl") {
+        throw new Error("Export format must be 'csv' or 'jsonl'.");
+      }
+      return fetchV1Json("GET", "/v1/websets/" + id + "/export." + fmt, null, null);
+    }
+
     async function exportWebsetCsv(websetId) {
-      return fetchV1Json("GET", "/v1/websets/" + validateBridgeId(websetId, "websetId") + "/export.csv", null, null);
+      return exportWebset(websetId, "csv");
+    }
+
+    async function exportWebsetJsonl(websetId) {
+      return exportWebset(websetId, "jsonl");
     }
 
     async function controlWebset(websetId, action, bodyObj) {
       var id = validateBridgeId(websetId, "websetId");
       var act = validateSafeSegment(String(action || "").trim().toLowerCase(), "action");
-      return fetchV1Json("POST", "/v1/websets/" + id + "/" + act, bodyObj || {}, null);
+      var payload = {};
+      if (bodyObj && typeof bodyObj === "object" && !Array.isArray(bodyObj)) {
+        var bKeys = Object.keys(bodyObj);
+        for (var bi = 0; bi < bKeys.length; bi++) {
+          payload[bKeys[bi]] = bodyObj[bKeys[bi]];
+        }
+      }
+      if (act === "resume" && payload.maxCostCredits !== undefined) {
+        var capRaw = payload.maxCostCredits;
+        delete payload.maxCostCredits;
+        if (capRaw !== null && String(capRaw).trim() !== "") {
+          if (typeof capRaw === "boolean" || !Number.isFinite(Number(capRaw)) || Number(capRaw) <= 0) {
+            throw new Error("maxCostCredits must be a positive number.");
+          }
+          payload.max_cost_credits = Number(capRaw);
+        }
+      }
+      return fetchV1Json("POST", "/v1/websets/" + id + "/" + act, payload, null);
+    }
+
+    async function deleteWebset(websetId) {
+      var id = validateBridgeId(websetId, "websetId");
+      return fetchV1Json("DELETE", "/v1/websets/" + id, null, null);
+    }
+
+    var MAX_WEBSET_ROW_PAGES = 200;
+
+    async function fetchWebsetCompletedRows(options) {
+      options = options || {};
+      var websetId = validateBridgeId(options.websetId, "websetId");
+      var mode = options.mode === "extract" ? "extract" : "route";
+      var rowCount = parseInt(options.rowCount, 10);
+      var valueIndices = Array.isArray(options.valueIndices) ? options.valueIndices : [];
+      var existingOutputs = Array.isArray(options.existingOutputs) ? options.existingOutputs : null;
+      if (isNaN(rowCount) || rowCount < 0) rowCount = valueIndices.length;
+      var maxPages = parseInt(options.maxPages, 10);
+      if (isNaN(maxPages) || maxPages < 1) maxPages = MAX_WEBSET_ROW_PAGES;
+
+      var detail = options.detail || null;
+      var status = options.status ? String(options.status) : "";
+      if (!status) {
+        var polled = await getWebsetStatus(websetId);
+        detail = polled.webset || polled;
+        status = String(detail.status || "running");
+      }
+
+      var outputs = [];
+      var written = [];
+      for (var i = 0; i < rowCount; i++) {
+        outputs.push(existingOutputs && i < existingOutputs.length ? existingOutputs[i] : "");
+        written.push(false);
+      }
+
+      var counts = detail && detail.counts && typeof detail.counts === "object" ? detail.counts : null;
+      var baseSkipped = Number(options.initialSkipped) || 0;
+      var countOk = counts ? Number(counts.ok !== undefined ? counts.ok : (counts.succeeded || 0)) : 0;
+      var countFailed = counts ? Number(counts.failed || 0) : 0;
+      var countSkipped = counts ? Number(counts.skipped || 0) : 0;
+      var countDone = counts
+        ? Number(counts.done !== undefined ? counts.done : (countOk + countFailed + countSkipped))
+        : 0;
+
+      var isTerminal =
+        status === "done" ||
+        status === "completed" ||
+        status === "paused" ||
+        status === "cancelled" ||
+        status === "failed";
+      var hasWriteTarget = valueIndices.length > 0 || rowCount > 0;
+
+      var processed = !isTerminal || !hasWriteTarget ? countDone : 0;
+      var succeeded = !isTerminal || !hasWriteTarget ? countOk : 0;
+      var failed = !isTerminal || !hasWriteTarget ? countFailed : 0;
+      var skipped = !isTerminal || !hasWriteTarget ? (baseSkipped + countSkipped) : baseSkipped;
+
+      if (isTerminal && hasWriteTarget) {
+        var totalExpected = valueIndices.length;
+        var nextOffset = 0;
+        var seenOffsets = Object.create(null);
+        var seenIndices = Object.create(null);
+        var seenCount = 0;
+        var pageCount = 0;
+
+        while (pageCount < maxPages && (totalExpected === 0 || seenCount < totalExpected)) {
+          if (seenOffsets[String(nextOffset)]) break;
+          seenOffsets[String(nextOffset)] = true;
+          pageCount++;
+
+          var limitArg = totalExpected > 0 ? Math.min(WEBSET_ROWS_PAGE, Math.max(1, totalExpected - seenCount)) : WEBSET_ROWS_PAGE;
+          var page = await getWebsetRows(websetId, nextOffset, limitArg);
+          var list = Array.isArray(page.rows) ? page.rows : [];
+          if (list.length === 0) break;
+
+          for (var p = 0; p < list.length; p++) {
+            var item = list[p] || {};
+            var idx = typeof item.index === "number" ? item.index : nextOffset + p;
+            if (seenIndices[String(idx)]) continue;
+            var origIdx = valueIndices.length > 0 ? valueIndices[idx] : idx;
+            if (origIdx === undefined || origIdx < 0 || (rowCount > 0 && origIdx >= rowCount)) continue;
+            seenIndices[String(idx)] = true;
+            seenCount++;
+
+            if (item.status === "skipped") {
+              skipped++;
+              continue;
+            }
+            if (item.status === "pending" || item.status === "queued" || item.status === "running") {
+              continue;
+            }
+            processed++;
+            if (item.error || item.status === "failed") {
+              failed++;
+              outputs[origIdx] = "ERROR: " + String(item.error || "Row failed");
+              written[origIdx] = true;
+            } else {
+              var extracted = mode === "route" ? extractFieldPath(item.result, options.fieldPath) : item.result;
+              succeeded++;
+              outputs[origIdx] = formatScalar(extracted);
+              written[origIdx] = true;
+            }
+          }
+
+          if (page.next_offset !== undefined && page.next_offset !== null) {
+            var cand = Number(page.next_offset);
+            if (!Number.isInteger(cand) || cand <= nextOffset || seenOffsets[String(cand)]) {
+              break;
+            }
+            nextOffset = cand;
+          } else {
+            if (list.length < WEBSET_ROWS_PAGE) break;
+            nextOffset += list.length;
+          }
+        }
+      }
+
+      return {
+        websetId: websetId,
+        status: status,
+        processed: processed,
+        succeeded: succeeded,
+        skipped: skipped,
+        failed: failed,
+        spentCredits: detail && detail.spent_credits !== undefined ? detail.spent_credits : 0,
+        valueIndices: valueIndices,
+        outputs: outputs,
+        written: written,
+      };
     }
 
     async function enrichValuesWithWebset(options) {
       options = options || {};
       var values = Array.isArray(options.values) ? options.values : [];
+      var existingOutputs = Array.isArray(options.existingOutputs) ? options.existingOutputs : null;
       var mode = options.mode === "extract" ? "extract" : "route";
       var concurrency = 8;
       if (options.concurrency !== undefined && options.concurrency !== null && options.concurrency !== "") {
@@ -775,9 +1204,12 @@
         valueIndices.push(i);
       }
 
-      var outputs = values.map(function () { return ""; });
+      var outputs = values.map(function (_, idx) {
+        return existingOutputs && idx < existingOutputs.length ? existingOutputs[idx] : "";
+      });
+      var written = values.map(function () { return false; });
       if (seedRows.length === 0) {
-        return { websetId: "", status: "completed", processed: 0, succeeded: 0, skipped: skipped, failed: 0, outputs: outputs };
+        return { websetId: "", status: "done", processed: 0, succeeded: 0, skipped: skipped, failed: 0, valueIndices: [], outputs: outputs, written: written };
       }
 
       var body = {
@@ -820,58 +1252,25 @@
       var detail = created.webset || created;
       var status = String(detail.status || "queued");
       for (var a = 0; a < pollLimit; a++) {
-        if (status === "completed" || status === "failed" || status === "cancelled" || status === "paused") break;
+        if (status === "done" || status === "completed" || status === "failed" || status === "cancelled" || status === "paused") break;
         if (pollDelay > 0) await sleepMs(pollDelay);
         var polled = await getWebsetStatus(websetId);
         detail = polled.webset || polled;
         status = String(detail.status || status);
       }
 
-      var processed = 0;
-      var succeeded = 0;
-      var failed = 0;
-      if (status === "completed" || status === "paused" || status === "cancelled" || status === "failed") {
-        var nextOffset = 0;
-        var fetched = 0;
-        while (fetched < seedRows.length) {
-          var page = await getWebsetRows(websetId, nextOffset, Math.min(WEBSET_ROWS_PAGE, seedRows.length - fetched));
-          var list = Array.isArray(page.rows) ? page.rows : [];
-          if (list.length === 0) break;
-          for (var p = 0; p < list.length; p++) {
-            var item = list[p] || {};
-            var idx = typeof item.index === "number" ? item.index : fetched;
-            var origIdx = valueIndices[idx];
-            if (origIdx === undefined) continue;
-            processed++;
-            if (item.error || item.status === "failed") {
-              failed++;
-              outputs[origIdx] = "ERROR: " + String(item.error || "Row failed");
-            } else {
-              var extracted = mode === "route" ? extractFieldPath(item.result, options.fieldPath) : item.result;
-              succeeded++;
-              outputs[origIdx] = formatScalar(extracted);
-            }
-            fetched++;
-          }
-          if (page.next_offset !== undefined && page.next_offset !== null && page.next_offset > nextOffset) {
-            nextOffset = page.next_offset;
-          } else {
-            nextOffset += list.length;
-          }
-          if (list.length < WEBSET_ROWS_PAGE && (page.next_offset === undefined || page.next_offset === null)) break;
-        }
-      }
-
-      return {
+      return fetchWebsetCompletedRows({
         websetId: websetId,
+        mode: mode,
+        fieldPath: options.fieldPath,
+        rowCount: values.length,
+        valueIndices: valueIndices,
+        existingOutputs: existingOutputs,
+        initialSkipped: skipped,
         status: status,
-        processed: processed,
-        succeeded: succeeded,
-        skipped: skipped,
-        failed: failed,
-        spentCredits: detail.spent_credits !== undefined ? detail.spent_credits : 0,
-        outputs: outputs,
-      };
+        detail: detail,
+        maxPages: options.maxPages,
+      });
     }
 
     // -- Monitors (/v1/monitors) --------------------------------------------
@@ -897,6 +1296,29 @@
       return fetchV1Json("PUT", "/v1/monitors/" + validateBridgeId(monitorId, "monitorId"), payload, null);
     }
 
+    async function setMonitorActive(monitorId, active) {
+      var id = validateBridgeId(monitorId, "monitorId");
+      var current = await listMonitors(id);
+      var mon = (current && current.monitor) || current || {};
+      var payload = {};
+      var keys = Object.keys(mon);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (k === "monitor_id" || k === "state" || k === "created_at" || k === "updated_at") {
+          continue;
+        }
+        if (k === "webhook" && mon.webhook && typeof mon.webhook === "object") {
+          var wh = {};
+          if (mon.webhook.url) wh.url = mon.webhook.url;
+          payload.webhook = wh;
+        } else {
+          payload[k] = mon[k];
+        }
+      }
+      payload.active = Boolean(active);
+      return updateMonitor(id, payload);
+    }
+
     async function deleteMonitor(monitorId) {
       return fetchV1Json("DELETE", "/v1/monitors/" + validateBridgeId(monitorId, "monitorId"), null, null);
     }
@@ -909,7 +1331,7 @@
       return fetchV1Json("GET", "/v1/monitors/" + validateBridgeId(monitorId, "monitorId") + "/deliveries", null, null);
     }
 
-    // ── Client Apps & MCP helpers ──────────────────────────────────────────
+    // -- Client Apps & MCP helpers ------------------------------------------
 
     async function listClientApps(options) {
       options = options || {};
@@ -1039,6 +1461,9 @@
         args.query = cleanQuery;
       }
       if (options.body !== undefined && options.body !== null) {
+        if (method === "GET" || method === "HEAD") {
+          throw new Error("Cannot send a request body with " + method + ". Use query parameters or choose POST/PUT/PATCH.");
+        }
         if (typeof options.body !== "object" || Array.isArray(options.body)) {
           throw new Error("body must be a JSON object.");
         }
@@ -1090,6 +1515,9 @@
         args.query = cleanQuery;
       }
       if (options.body !== undefined && options.body !== null) {
+        if (method === "GET" || method === "HEAD") {
+          throw new Error("Cannot send a request body with " + method + ". Use query parameters or choose POST/PUT/PATCH.");
+        }
         if (typeof options.body !== "object" || Array.isArray(options.body)) {
           throw new Error("body must be a JSON object.");
         }
@@ -1100,6 +1528,9 @@
 
     return {
       call: call,
+      getAsyncRun: getAsyncRun,
+      cancelAsyncRun: cancelAsyncRun,
+      approveAsyncRun: approveAsyncRun,
       extract: extract,
       search: search,
       searchCatalog: searchCatalog,
@@ -1112,12 +1543,17 @@
       listWebsets: listWebsets,
       getWebsetStatus: getWebsetStatus,
       getWebsetRows: getWebsetRows,
+      exportWebset: exportWebset,
       exportWebsetCsv: exportWebsetCsv,
+      exportWebsetJsonl: exportWebsetJsonl,
       controlWebset: controlWebset,
+      deleteWebset: deleteWebset,
+      fetchWebsetCompletedRows: fetchWebsetCompletedRows,
       enrichValuesWithWebset: enrichValuesWithWebset,
       listMonitors: listMonitors,
       createMonitor: createMonitor,
       updateMonitor: updateMonitor,
+      setMonitorActive: setMonitorActive,
       deleteMonitor: deleteMonitor,
       runMonitor: runMonitor,
       getMonitorDeliveries: getMonitorDeliveries,
@@ -1132,6 +1568,7 @@
       clearApiKey: clearApiKey,
       getApiKeyStatus: getApiKeyStatus,
       setProxyConfig: setProxyConfig,
+      saveProxySettings: saveProxySettings,
       clearCache: clearCache,
       getCacheStats: getCacheStats,
     };
@@ -1148,12 +1585,20 @@
     validateBridgeId: validateBridgeId,
     validateAppId: validateAppId,
     validateExtractUrl: validateExtractUrl,
+    validateOwnProxyHost: validateOwnProxyHost,
+    getProxySummary: getProxySummary,
     validateProxyConfig: validateProxyConfig,
     toWebsetProxyConfig: toWebsetProxyConfig,
     extractFieldPath: extractFieldPath,
     serializeQuery: serializeQuery,
+    isTextContentType: isTextContentType,
+    formatIsoTimestamp: formatIsoTimestamp,
+    formatHttpError: formatHttpError,
     createApiClayExcelRuntime: createApiClayExcelRuntime,
     call: defaultRuntime.call,
+    getAsyncRun: defaultRuntime.getAsyncRun,
+    cancelAsyncRun: defaultRuntime.cancelAsyncRun,
+    approveAsyncRun: defaultRuntime.approveAsyncRun,
     extract: defaultRuntime.extract,
     search: defaultRuntime.search,
     searchCatalog: defaultRuntime.searchCatalog,
@@ -1166,12 +1611,17 @@
     listWebsets: defaultRuntime.listWebsets,
     getWebsetStatus: defaultRuntime.getWebsetStatus,
     getWebsetRows: defaultRuntime.getWebsetRows,
+    exportWebset: defaultRuntime.exportWebset,
     exportWebsetCsv: defaultRuntime.exportWebsetCsv,
+    exportWebsetJsonl: defaultRuntime.exportWebsetJsonl,
     controlWebset: defaultRuntime.controlWebset,
+    deleteWebset: defaultRuntime.deleteWebset,
+    fetchWebsetCompletedRows: defaultRuntime.fetchWebsetCompletedRows,
     enrichValuesWithWebset: defaultRuntime.enrichValuesWithWebset,
     listMonitors: defaultRuntime.listMonitors,
     createMonitor: defaultRuntime.createMonitor,
     updateMonitor: defaultRuntime.updateMonitor,
+    setMonitorActive: defaultRuntime.setMonitorActive,
     deleteMonitor: defaultRuntime.deleteMonitor,
     runMonitor: defaultRuntime.runMonitor,
     getMonitorDeliveries: defaultRuntime.getMonitorDeliveries,
@@ -1186,6 +1636,7 @@
     clearApiKey: defaultRuntime.clearApiKey,
     getApiKeyStatus: defaultRuntime.getApiKeyStatus,
     setProxyConfig: defaultRuntime.setProxyConfig,
+    saveProxySettings: defaultRuntime.saveProxySettings,
     clearCache: defaultRuntime.clearCache,
     getCacheStats: defaultRuntime.getCacheStats,
   };

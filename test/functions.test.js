@@ -16,11 +16,17 @@ function makeMemoryStorage() {
   };
 }
 
-function makeMockResponse(status, body) {
+function makeMockResponse(status, body, headers = {}) {
+  const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  const rawStr = typeof body === "string" ? body : JSON.stringify(body);
   return {
     ok: status >= 200 && status < 300,
     status,
-    text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+    headers: {
+      get: (name) => lower[String(name).toLowerCase()] || null,
+    },
+    arrayBuffer: async () => Buffer.from(rawStr).buffer,
+    text: async () => rawStr,
   };
 }
 
@@ -54,6 +60,12 @@ test("taskpane HTML and JS have no unsafe innerHTML or hardcoded keys", () => {
   assert.ok(!/\.innerHTML\b/i.test(html + js));
   assert.ok(!/\beval\s*\(/i.test(html + js));
   assert.ok(!/apiclay_[a-f0-9]{16,}/i.test(html + js));
+  // Taskpane exposes extract format/render controls when Webset mode is extract
+  assert.ok(html.includes('id="webset-format"'));
+  assert.ok(html.includes('id="webset-render"'));
+  assert.ok(js.includes("toggleWebsetModeFields"));
+  assert.ok(html.includes('id="proxy-pass"'));
+  assert.ok(html.includes('type="password"'));
 });
 
 test("APICLAY.CALL sends Bearer auth, extracts fieldPath, caches responses, and respects TTL", async () => {
@@ -153,12 +165,12 @@ test("Native /v1/websets bulk enrichment, /v1/account/status (=APICLAY.BALANCE),
         return makeMockResponse(201, { webset_id: "ws999xyz", webset: { webset_id: "ws999xyz", status: "queued" } });
       }
       if (url === "https://api.apiclay.com/v1/websets/ws999xyz") {
-        return makeMockResponse(200, { webset: { webset_id: "ws999xyz", status: "completed", spent_credits: 0.004 } });
+        return makeMockResponse(200, { webset: { webset_id: "ws999xyz", status: "done", spent_credits: 0.004 } });
       }
       if (url.startsWith("https://api.apiclay.com/v1/websets/ws999xyz/rows")) {
         return makeMockResponse(200, {
           rows: [
-            { index: 0, status: "succeeded", result: "# Example 1" },
+            { index: 0, status: "ok", result: "# Example 1" },
             { index: 1, status: "failed", error: "Timeout" },
           ],
         });
@@ -337,13 +349,341 @@ test("Forward-compatibility: future server enums/caps pass through to fetch and 
 test("Error handling rejects missing API key, traversal/reserved routes, 402 credits, and prototype paths", async () => {
   const runtime = excelApi.createApiClayExcelRuntime({
     storage: makeMemoryStorage(),
-    fetchImpl: async () => makeMockResponse(402, { message: "Out of credits" }),
+    fetchImpl: async () => makeMockResponse(402, { code: "INSUFFICIENT_BALANCE", error: "INSUFFICIENT_BALANCE", message: "Out of credits" }),
   });
 
   await assert.rejects(() => runtime.call("vendor/route"), /API key not configured/i);
   await runtime.setApiKey("apiclay_excel_test_1234");
   await assert.rejects(() => runtime.call("vendor/../secret"), /traversal|\.\./i);
   await assert.rejects(() => runtime.call("vendor/__internal"), /reserved/i);
-  await assert.rejects(() => runtime.call("vendor/route"), /402/);
+  await assert.rejects(() => runtime.call("vendor/route"), /ApiClay credits exhausted \(402\)/);
   assert.throws(() => excelApi.extractFieldPath({}, "constructor.prototype"), /Disallowed fieldPath/i);
+});
+
+test("Upstream 401/402 disambiguation, binary responses, skipped Webset rows, own-proxy safety, days/startDate, GET-body guard, and Monitor pause/resume", async () => {
+  let putBody = null;
+  let lastAcctUrl = "";
+  const runtime = excelApi.createApiClayExcelRuntime({
+    storage: makeMemoryStorage(),
+    sleepMs: async () => {},
+    fetchImpl: async (url, init) => {
+      if (url.includes("/v1/api/vendor/upstream401")) {
+        return makeMockResponse(401, { error: "Upstream key rejected" });
+      }
+      if (url.includes("/v1/api/vendor/upstream402")) {
+        return makeMockResponse(402, { message: "Upstream billing plan required" });
+      }
+      if (url.includes("/v1/api/vendor/apiclay403")) {
+        return makeMockResponse(403, { error: "AUTH_FAILED", code: "AUTH_FAILED", message: "Authentication failed" });
+      }
+      if (url.includes("/v1/api/vendor/pdf")) {
+        return makeMockResponse(200, "%PDF-1.7", { "Content-Type": "application/pdf" });
+      }
+      if (url.startsWith("https://api.apiclay.com/v1/account/status")) {
+        lastAcctUrl = url;
+        return makeMockResponse(200, { balance: 15, timezone: "UTC" });
+      }
+      if (url === "https://api.apiclay.com/v1/monitors/mon77" && init.method === "GET") {
+        return makeMockResponse(200, {
+          monitor: {
+            monitor_id: "mon77",
+            name: "Pricing Watch",
+            target: { vendor: "shop", path: "/price", method: "GET" },
+            schedule: { interval_seconds: 3600 },
+            diff: { mode: "sha256" },
+            webhook: { url: "https://hooks.example.com/m", secret_set: true },
+            active: true,
+            state: { last_run_at: 1735300000 },
+            created_at: 1735200000,
+            updated_at: 1735250000,
+          },
+        });
+      }
+      if (url === "https://api.apiclay.com/v1/monitors/mon77" && init.method === "PUT") {
+        putBody = JSON.parse(init.body);
+        return makeMockResponse(200, { monitor_id: "mon77", monitor: { monitor_id: "mon77", active: putBody.active } });
+      }
+      if (url === "https://api.apiclay.com/v1/websets" && init.method === "POST") {
+        return makeMockResponse(201, { webset_id: "wsSkipXl", webset: { webset_id: "wsSkipXl", status: "done" } });
+      }
+      if (url.startsWith("https://api.apiclay.com/v1/websets/wsSkipXl/rows")) {
+        return makeMockResponse(200, {
+          rows: [
+            { index: 0, status: "ok", result: "Result 1" },
+            { index: 1, status: "skipped", result: null, error: "" },
+          ],
+        });
+      }
+      throw new Error("Unexpected URL: " + url);
+    },
+  });
+
+  await runtime.setApiKey("apiclay_excel_test_1234");
+  await assert.rejects(() => runtime.call("vendor/upstream401"), /upstream API, not your ApiClay account/i);
+  await assert.rejects(() => runtime.call("vendor/upstream402"), /upstream API, not your ApiClay account/i);
+  await assert.rejects(() => runtime.call("vendor/apiclay403"), /ApiClay auth error/i);
+
+  const binText = await runtime.call("vendor/pdf");
+  assert.match(binText, /Binary response \(application\/pdf/i);
+
+  await runtime.getAccountStatus("UTC", true, 3, "2026-12-01T12:00:00Z");
+  assert.ok(lastAcctUrl.includes("days=3"));
+  assert.ok(lastAcctUrl.includes("start_date=2026-12-01"));
+  await assert.rejects(() => runtime.getAccountStatus("UTC", false, 8), /between 1 and 7/i);
+
+  await assert.rejects(() => runtime.callApiViaMcp({ vendor: "shop", path: "/items", method: "GET", body: { a: 1 } }), /Cannot send a request body with GET/i);
+  await assert.rejects(() => runtime.callAsClientApp({ appId: "app_xl01", vendor: "shop", path: "/items", method: "GET", body: { a: 1 } }), /Cannot send a request body with GET/i);
+
+  await runtime.setMonitorActive("mon77", false);
+  assert.equal(putBody.active, false);
+  assert.equal(putBody.monitor_id, undefined);
+  assert.equal(putBody.state, undefined);
+  assert.equal(putBody.created_at, undefined);
+  assert.equal(putBody.updated_at, undefined);
+  assert.equal(putBody.webhook.secret_set, undefined);
+
+  const skipSummary = await runtime.enrichValuesWithWebset({ values: ["a", "b"], mode: "route", route: "shop/item", paramName: "q", pollDelayMs: 0 });
+  assert.equal(skipSummary.status, "done");
+  assert.equal(skipSummary.succeeded, 1);
+  assert.equal(skipSummary.skipped, 1);
+  assert.deepEqual(skipSummary.outputs, ["Result 1", ""]);
+
+  await assert.rejects(() => runtime.saveProxySettings({ mode: "own", hostname: "http://proxy.example.com:8080" }), /omit http:\/\//i);
+  await runtime.saveProxySettings({ mode: "own", hostname: "proxy1.example.com:8080", username: "u1", password: "pw_secret_xl" });
+  const st = await runtime.getApiKeyStatus();
+  assert.ok(!JSON.stringify(st).includes("pw_secret_xl"));
+  assert.equal(st.proxySummary.passwordSet, true);
+  await runtime.saveProxySettings({ mode: "own", hostname: "proxy2.example.com:8080", username: "u1", password: "" });
+  assert.equal((await runtime.getApiKeyStatus()).proxySummary.passwordSet, false);
+});
+
+test("Red-team fixes: WAF 403, proxy-scoped extract cache & invalidation, non-destructive writeback, cycle guard, status=done, delete/export.jsonl/resume cap, async runs, and selection capture", async () => {
+  // WAF 403 must not blame API key
+  assert.match(excelApi.formatHttpError(403, "<html>WAF blocked</html>", false), /^ApiClay HTTP 403:/);
+  assert.doesNotMatch(excelApi.formatHttpError(403, "<html>WAF blocked</html>", false), /auth error/i);
+  assert.match(
+    excelApi.formatHttpError(403, JSON.stringify({ code: "AUTH_FAILED", error: "AUTH_FAILED", message: "revoked" }), false),
+    /ApiClay auth error/i
+  );
+
+  // Own-proxy Webset Extract requires non-empty username and password
+  assert.throws(
+    () => excelApi.toWebsetProxyConfig('{"hostname":"proxy.example.com:8080","username":"","password":""}'),
+    /non-empty proxy username and password/i
+  );
+
+  // Extract cache respects proxy changes and saveProxySettings clears cache
+  let extractHits = 0;
+  let lastResumeBody = null;
+  const seenCalls = [];
+  const runtime = excelApi.createApiClayExcelRuntime({
+    storage: makeMemoryStorage(),
+    sleepMs: async () => {},
+    fetchImpl: async (url, init) => {
+      seenCalls.push({ url, method: init.method, headers: init.headers, body: init.body });
+      if (url.includes("/v1/api/apiclay/extract")) {
+        extractHits++;
+        return makeMockResponse(200, "extract #" + extractHits + " via " + init.headers["X-Proxy-Config"]);
+      }
+      if (url === "https://api.apiclay.com/v1/websets" && init.method === "POST") {
+        return makeMockResponse(201, { webset_id: "wsPreserve", webset: { webset_id: "wsPreserve", status: "done" } });
+      }
+      if (url.startsWith("https://api.apiclay.com/v1/websets/wsPreserve/rows")) {
+        return makeMockResponse(200, {
+          rows: [
+            { index: 0, status: "ok", result: "Updated 0" },
+            { index: 1, status: "skipped", result: null },
+          ],
+          next_offset: 0,
+        });
+      }
+      if (url === "https://api.apiclay.com/v1/websets/wsPreserve/resume") {
+        lastResumeBody = JSON.parse(init.body);
+        return makeMockResponse(200, { webset: { webset_id: "wsPreserve", status: "queued" } });
+      }
+      if (url === "https://api.apiclay.com/v1/websets/wsPreserve/export.jsonl") {
+        return makeMockResponse(200, { url: "https://cdn.apiclay.com/ws.jsonl", format: "jsonl" });
+      }
+      if (url === "https://api.apiclay.com/v1/websets/wsPreserve" && init.method === "DELETE") {
+        return makeMockResponse(200, { deleted: true });
+      }
+      if (url.includes("/v1/api/apiclay/runs/run99")) {
+        return makeMockResponse(200, { run_id: "run99", status: "succeeded", done: true });
+      }
+      if (url.includes("/v1/api/acme/slow")) {
+        return makeMockResponse(202, { run_id: "run99", status: "queued" });
+      }
+      throw new Error("Unexpected URL: " + url);
+    },
+  });
+
+  await runtime.setApiKey("apiclay_excel_test_1234");
+  const firstExtract = await runtime.extract("https://example.org", "markdown", "auto");
+  const cachedExtract = await runtime.extract("https://example.org", "markdown", "auto");
+  assert.equal(firstExtract, cachedExtract);
+  assert.equal(extractHits, 1);
+
+  await runtime.saveProxySettings({ mode: "apiclay", poolType: "residential", country: "DE", capBytes: 2000000 });
+  const deExtract = await runtime.extract("https://example.org", "markdown", "auto");
+  assert.equal(extractHits, 2);
+  assert.ok(deExtract.includes('"country":"DE"'));
+
+  // Empty-input early return uses status="done" and preserves existing outputs
+  const emptyRes = await runtime.enrichValuesWithWebset({
+    values: ["", "  "],
+    existingOutputs: ["Keep A", "Keep B"],
+    mode: "route",
+    route: "acme/lookup",
+    paramName: "q",
+  });
+  assert.equal(emptyRes.status, "done");
+  assert.deepEqual(emptyRes.outputs, ["Keep A", "Keep B"]);
+  assert.deepEqual(emptyRes.written, [false, false]);
+
+  // Non-destructive writeback preserves blank & skipped cells + stops on repeating next_offset
+  const partial = await runtime.enrichValuesWithWebset({
+    values: ["row0", "", "row2"],
+    existingOutputs: ["Old 0", "Keep Blank Row", "Keep Skipped Row"],
+    mode: "route",
+    route: "acme/lookup",
+    paramName: "q",
+    pollDelayMs: 0,
+  });
+  assert.deepEqual(partial.outputs, ["Updated 0", "Keep Blank Row", "Keep Skipped Row"]);
+  assert.deepEqual(partial.written, [true, false, false]);
+
+  // Resume with max_cost_credits, export.jsonl, deleteWebset, and async runs
+  await runtime.controlWebset("wsPreserve", "resume", { maxCostCredits: 3.5 });
+  assert.deepEqual(lastResumeBody, { max_cost_credits: 3.5 });
+
+  const expJsonl = await runtime.exportWebsetJsonl("wsPreserve");
+  assert.equal(expJsonl.format, "jsonl");
+
+  const delRes = await runtime.deleteWebset("wsPreserve");
+  assert.equal(delRes.deleted, true);
+
+  await runtime.call("acme/slow", "{}", "run_id", { asyncMode: true });
+  assert.equal(seenCalls[seenCalls.length - 1].headers["X-ApiClay-Async"], "true");
+  await runtime.getAsyncRun("run99");
+  await runtime.cancelAsyncRun("run99");
+  await runtime.approveAsyncRun("run99", { otp: "111222" });
+
+  // Verify taskpane captures sheet/address + column 0 before Webset, strips sheet prefix, and wires clearPassword + new controls
+  const tpJs = fs.readFileSync(path.join(__dirname, "..", "src", "taskpane", "taskpane.js"), "utf8");
+  const tpHtml = fs.readFileSync(path.join(__dirname, "..", "src", "taskpane", "taskpane.html"), "utf8");
+  assert.ok(tpJs.includes("inputCol.worksheet.name"));
+  assert.ok(tpJs.includes('rawAddr.lastIndexOf("!")'));
+  assert.ok(tpJs.includes("getRange(localAddr).getColumn(0).getOffsetRange(0, 1)"));
+  assert.ok(tpJs.includes("ApiClayExcel.getWebsetStatus(targetId)"));
+  assert.ok(tpJs.includes("clearPassword:"));
+  assert.ok(tpHtml.includes("proxy-clear-pass"));
+  assert.ok(tpHtml.includes("check-webset-btn"));
+  assert.ok(tpHtml.includes("export-webset-jsonl-btn"));
+  assert.ok(tpHtml.includes("delete-webset-btn"));
+});
+
+test("Round-2 fixes: binary notice cancels body without arrayBuffer, running/pasted Webset counts skip /rows, strict startDate, and bounded formatIsoTimestamp", async () => {
+  let canceled = false;
+  let rowsCalls = 0;
+  let lastAcctUrl = "";
+
+  const runtime = excelApi.createApiClayExcelRuntime({
+    storage: makeMemoryStorage(),
+    sleepMs: async () => {},
+    fetchImpl: async (url) => {
+      if (url.includes("/v1/api/vendor/bigpdf")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([
+            ["content-type", "application/pdf"],
+            ["content-length", "104857600"],
+          ]),
+          body: {
+            async cancel() {
+              canceled = true;
+            },
+          },
+          async arrayBuffer() {
+            throw new Error("arrayBuffer must not be called for binary notice");
+          },
+          async text() {
+            throw new Error("text must not be called for binary notice");
+          },
+        };
+      }
+      if (url === "https://api.apiclay.com/v1/websets/wsPasted1") {
+        return makeMockResponse(200, {
+          webset: {
+            webset_id: "wsPasted1",
+            status: "done",
+            spent_credits: 0.42,
+            counts: { total: 100, done: 100, ok: 95, failed: 3, skipped: 2 },
+          },
+        });
+      }
+      if (url === "https://api.apiclay.com/v1/websets/wsRunning1") {
+        return makeMockResponse(200, {
+          webset: {
+            webset_id: "wsRunning1",
+            status: "running",
+            spent_credits: 0.12,
+            counts: { total: 50, done: 20, ok: 18, failed: 1, skipped: 1 },
+          },
+        });
+      }
+      if (url.includes("/rows")) {
+        rowsCalls++;
+        return makeMockResponse(200, { rows: [] });
+      }
+      if (url.includes("/v1/account/status")) {
+        lastAcctUrl = url;
+        return makeMockResponse(200, { balance: 15 });
+      }
+      throw new Error("Unexpected URL: " + url);
+    },
+  });
+
+  await runtime.setApiKey("apiclay_excel_test_1234");
+
+  // Binary notice reads Content-Length & cancels stream without buffering arrayBuffer()
+  const pdfNotice = await runtime.call("vendor/bigpdf", "{}");
+  assert.equal(canceled, true);
+  assert.match(pdfNotice, /Binary response \(application\/pdf, 104857600 bytes\)/);
+
+  // Pasted/reloaded Webset (rowCount=0, valueIndices=[]) skips /rows and returns detail.counts
+  const pastedSummary = await runtime.fetchWebsetCompletedRows({
+    websetId: "wsPasted1",
+    rowCount: 0,
+    valueIndices: [],
+  });
+  assert.equal(rowsCalls, 0);
+  assert.equal(pastedSummary.processed, 100);
+  assert.equal(pastedSummary.succeeded, 95);
+  assert.equal(pastedSummary.failed, 3);
+  assert.equal(pastedSummary.skipped, 2);
+  assert.deepEqual(pastedSummary.outputs, []);
+
+  // Running Webset reports live progress from detail.counts instead of all zeros
+  const runningSummary = await runtime.fetchWebsetCompletedRows({
+    websetId: "wsRunning1",
+    rowCount: 50,
+    valueIndices: [0, 1],
+  });
+  assert.equal(rowsCalls, 0);
+  assert.equal(runningSummary.status, "running");
+  assert.equal(runningSummary.processed, 20);
+  assert.equal(runningSummary.succeeded, 18);
+  assert.equal(runningSummary.failed, 1);
+  assert.equal(runningSummary.skipped, 1);
+
+  // Bounded formatIsoTimestamp and strict startDate validation
+  assert.equal(excelApi.formatIsoTimestamp(1e20), "");
+  assert.equal(excelApi.formatIsoTimestamp(Infinity), "");
+  assert.equal(excelApi.formatIsoTimestamp(1735300000), "2024-12-27T11:46:40.000Z");
+
+  await runtime.getAccountStatus("UTC", true, 5, "2026-04-01T10:00:00Z");
+  assert.ok(lastAcctUrl.includes("start_date=2026-04-01"));
+  await assert.rejects(() => runtime.getAccountStatus("UTC", true, 5, "2026-04-01Tgarbage"), /YYYY-MM-DD/i);
+  await assert.rejects(() => runtime.getAccountStatus("UTC", true, 5, "2026-02-30"), /valid calendar date/i);
 });

@@ -14,6 +14,7 @@ When you run `=APICLAY.CALL`, `=APICLAY.EXTRACT`, `=APICLAY.SEARCH`, `=APICLAY.D
 ## Credential Storage and Authentication
 
 - Your personal ApiClay buyer API key is saved locally in `OfficeRuntime.storage` (never written into workbook cells). You can remove it anytime from the ApiClay taskpane or revoke it at [apiclay.com/dashboard/keys](https://apiclay.com/dashboard/keys).
+- If you enter your own proxy credentials in the taskpane, they are stored locally in `OfficeRuntime.storage`, never echoed back to the UI, used by ApiClay only for that extraction call (never saved to your ApiClay proxy list), and may remain encrypted in a background Webset record until that Webset is deleted.
 - ApiClay for Excel authenticates using personal buyer API keys (`Authorization: Bearer <api_key>`). ApiClay's OAuth 2.1 sign-in flow serves supported MCP clients such as ChatGPT, Cursor, Claude, Claude Code, and VS Code rather than Excel Office Add-ins.
 - In-memory TTL caching (default 5 minutes) reduces repeated credit spend during Excel recalculation and clears when you close the runtime or click Clear Cache.
 

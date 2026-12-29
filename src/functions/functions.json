@@ -3,7 +3,7 @@
     {
       "id": "CALL",
       "name": "CALL",
-      "description": "Calls any ApiClay marketplace or private API route (/v1/api/<vendor>/<path>) and optionally extracts a JSON field path.",
+      "description": "Calls a marketplace or private API route and optionally extracts a JSON field path. Uses credits (failed calls auto-refund).",
       "helpUrl": "https://apiclay.com/discover",
       "result": {
         "type": "any",
@@ -36,7 +36,7 @@
     {
       "id": "EXTRACT",
       "name": "EXTRACT",
-      "description": "Extracts clean Markdown, text, links, or JSON from any public webpage using /v1/api/apiclay/extract.",
+      "description": "Extracts clean Markdown, text, links, or structured JSON from a public webpage. Uses credits (failed pages auto-refund).",
       "helpUrl": "https://apiclay.com/discover",
       "result": {
         "type": "string",
@@ -65,7 +65,7 @@
     {
       "id": "SEARCH",
       "name": "SEARCH",
-      "description": "Searches the ApiClay marketplace via GET /v1/catalog/search (free - 0 credits) and spills a dynamic table.",
+      "description": "Searches the marketplace for matching APIs and spills a dynamic table. Free.",
       "helpUrl": "https://apiclay.com/discover",
       "result": {
         "type": "any",
@@ -89,7 +89,7 @@
     {
       "id": "DESCRIBE",
       "name": "DESCRIBE",
-      "description": "Describes an ApiClay vendor's routes, HTTP methods, names, and per-call pricing via GET /v1/catalog/<vendor> (free - 0 credits).",
+      "description": "Describes a vendor's routes, HTTP methods, names, and per-call pricing. Free.",
       "helpUrl": "https://apiclay.com/discover",
       "result": {
         "type": "any",
@@ -106,7 +106,7 @@
     {
       "id": "BALANCE",
       "name": "BALANCE",
-      "description": "Returns your live ApiClay account credit balance via GET /v1/account/status (free - 0 credits).",
+      "description": "Returns your live account credit balance. Free.",
       "helpUrl": "https://apiclay.com/dashboard/credits",
       "result": {
         "type": "number",
@@ -117,7 +117,7 @@
     {
       "id": "CLIENTAPPS",
       "name": "CLIENTAPPS",
-      "description": "Lists your ApiClay Client Apps or inspects one Client App and today's usage via /v1/mcp (free - 0 credits).",
+      "description": "Lists your Client Apps or inspects one Client App and today's usage. Free.",
       "helpUrl": "https://apiclay.com/dashboard/client-apps",
       "result": {
         "type": "any",
