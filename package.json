@@ -1,0 +1,42 @@
+{
+  "name": "@apiclay/excel-addin",
+  "version": "1.0.0",
+  "description": "Microsoft Excel Office Add-in for ApiClay. Connect 1,500+ REST APIs, extract webpages to Markdown or JSON, run bulk Websets, track live balances and pricing, and manage Monitors and Client Apps from Excel.",
+  "author": {
+    "name": "ApiClay Team",
+    "email": "hello@apiclay.com",
+    "url": "https://apiclay.com"
+  },
+  "homepage": "https://apiclay.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/apiclay/apiclay-excel-addin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/apiclay/apiclay-excel-addin/issues",
+    "email": "hello@apiclay.com"
+  },
+  "keywords": [
+    "apiclay",
+    "excel",
+    "office-addin",
+    "custom-functions",
+    "rest-api",
+    "api-connector",
+    "web-scraping",
+    "html-to-markdown",
+    "mcp",
+    "data-enrichment"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "validate:manifest": "office-addin-manifest validate manifest.xml"
+  },
+  "devDependencies": {
+    "office-addin-manifest": "^1.13.0"
+  }
+}

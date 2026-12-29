@@ -1,0 +1,136 @@
+{
+  "functions": [
+    {
+      "id": "CALL",
+      "name": "CALL",
+      "description": "Calls any ApiClay marketplace or private API route (/v1/api/<vendor>/<path>) and optionally extracts a JSON field path.",
+      "helpUrl": "https://apiclay.com/discover",
+      "result": {
+        "type": "any",
+        "dimensionality": "scalar"
+      },
+      "parameters": [
+        {
+          "name": "route",
+          "description": "ApiClay route in 'vendor/path' format (e.g. 'weather/forecast').",
+          "type": "string"
+        },
+        {
+          "name": "paramsJson",
+          "description": "Optional JSON object string of query parameters (e.g. '{\"city\":\"London\"}').",
+          "type": "string",
+          "optional": true
+        },
+        {
+          "name": "fieldPath",
+          "description": "Optional dot or bracket path to extract from JSON response (e.g. 'results[0].temp').",
+          "type": "string",
+          "optional": true
+        }
+      ],
+      "options": {
+        "requiresAddress": false,
+        "requiresParameterAddresses": false
+      }
+    },
+    {
+      "id": "EXTRACT",
+      "name": "EXTRACT",
+      "description": "Extracts clean Markdown, text, links, or JSON from any public webpage using /v1/api/apiclay/extract.",
+      "helpUrl": "https://apiclay.com/discover",
+      "result": {
+        "type": "string",
+        "dimensionality": "scalar"
+      },
+      "parameters": [
+        {
+          "name": "url",
+          "description": "Public http:// or https:// URL to extract.",
+          "type": "string"
+        },
+        {
+          "name": "format",
+          "description": "Optional output format: markdown, text, json, semantic_tree, links, xhr_json, or page_json.",
+          "type": "string",
+          "optional": true
+        },
+        {
+          "name": "renderMode",
+          "description": "Optional render mode: auto (default), static, or js.",
+          "type": "string",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "id": "SEARCH",
+      "name": "SEARCH",
+      "description": "Searches the ApiClay marketplace via GET /v1/catalog/search (free - 0 credits) and spills a dynamic table.",
+      "helpUrl": "https://apiclay.com/discover",
+      "result": {
+        "type": "any",
+        "dimensionality": "matrix"
+      },
+      "parameters": [
+        {
+          "name": "query",
+          "description": "Search keywords (leave empty to list available APIs).",
+          "type": "string",
+          "optional": true
+        },
+        {
+          "name": "limit",
+          "description": "Maximum number of results to return (1-50, default 10).",
+          "type": "number",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "id": "DESCRIBE",
+      "name": "DESCRIBE",
+      "description": "Describes an ApiClay vendor's routes, HTTP methods, names, and per-call pricing via GET /v1/catalog/<vendor> (free - 0 credits).",
+      "helpUrl": "https://apiclay.com/discover",
+      "result": {
+        "type": "any",
+        "dimensionality": "matrix"
+      },
+      "parameters": [
+        {
+          "name": "vendor",
+          "description": "ApiClay vendor username (returned by =APICLAY.SEARCH).",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "BALANCE",
+      "name": "BALANCE",
+      "description": "Returns your live ApiClay account credit balance via GET /v1/account/status (free - 0 credits).",
+      "helpUrl": "https://apiclay.com/dashboard/credits",
+      "result": {
+        "type": "number",
+        "dimensionality": "scalar"
+      },
+      "parameters": []
+    },
+    {
+      "id": "CLIENTAPPS",
+      "name": "CLIENTAPPS",
+      "description": "Lists your ApiClay Client Apps or inspects one Client App and today's usage via /v1/mcp (free - 0 credits).",
+      "helpUrl": "https://apiclay.com/dashboard/client-apps",
+      "result": {
+        "type": "any",
+        "dimensionality": "matrix"
+      },
+      "parameters": [
+        {
+          "name": "appId",
+          "description": "Optional Client App ID (app_...) to inspect one app, routes, and today's calls/errors.",
+          "type": "string",
+          "optional": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ApiClay for Excel</title>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  <script src="../functions/functions.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      font-size: 13px;
+      color: #1f2937;
+      background: #f8fafc;
+      line-height: 1.45;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .topbar h1 { margin: 0; font-size: 16px; color: #0f172a; }
+    .pill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .pill-ok { background: #dcfce7; color: #166534; }
+    .pill-warn { background: #fef3c7; color: #92400e; }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .card h2 { margin: 0 0 8px 0; font-size: 13px; color: #0f172a; }
+    label { display: block; font-size: 12px; font-weight: 600; margin: 8px 0 4px 0; color: #334155; }
+    input, select, textarea {
+      width: 100%;
+      padding: 7px 8px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    textarea { min-height: 58px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+    button.primary {
+      flex: 1;
+      background: #0f6cbd;
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #f1f5f9;
+      color: #0f172a;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .status {
+      margin-top: 8px;
+      padding: 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      display: none;
+      word-break: break-word;
+    }
+    .status.ok { display: block; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+    .status.err { display: block; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+    .muted { font-size: 11px; color: #64748b; margin-top: 4px; }
+    .result-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .result-item {
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      padding: 8px;
+      background: #f8fafc;
+    }
+    .result-title { font-weight: 600; font-size: 12px; color: #0f172a; }
+    .result-meta { font-size: 11px; color: #475569; margin: 2px 0 6px 0; }
+    code { background: #f1f5f9; padding: 1px 4px; border-radius: 4px; font-size: 11px; }
+    a { color: #0f6cbd; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>ApiClay for Excel</h1>
+    <span id="status-pill" class="pill pill-warn">Loading...</span>
+  </div>
+
+  <div class="card">
+    <h2>API Key &amp; Live Balance</h2>
+    <div class="muted">Get a buyer API key at <a href="https://apiclay.com/dashboard/keys" target="_blank" rel="noopener noreferrer">apiclay.com/dashboard/keys</a>. Stored locally in OfficeRuntime storage.</div>
+    <div id="masked-key" class="muted"></div>
+    <div id="balance-info" class="muted"></div>
+    <div id="pricing-info" class="muted"></div>
+    <label for="api-key">ApiClay API Key</label>
+    <input id="api-key" type="password" placeholder="apiclay_YOUR_API_KEY" autocomplete="off">
+    <div class="row">
+      <button id="save-key" type="button" class="primary">Save Key</button>
+      <button id="clear-key" type="button" class="secondary">Clear</button>
+    </div>
+    <div id="key-msg" class="status" role="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>Bulk Enrichment (Native /v1/websets)</h2>
+    <div class="muted">Select a column of inputs in Excel, submit a server-side Webset job, and write outputs to the next column.</div>
+    <label for="webset-mode">Mode</label>
+    <select id="webset-mode">
+      <option value="route">Call Route (kind: route)</option>
+      <option value="extract">Extract Webpages (kind: extract)</option>
+    </select>
+    <label for="webset-route">Route (vendor/path, for route mode)</label>
+    <input id="webset-route" type="text" placeholder="vendor/search">
+    <label for="webset-param">Query Param Name</label>
+    <input id="webset-param" type="text" value="q">
+    <label for="webset-field">Field Path (optional)</label>
+    <input id="webset-field" type="text" placeholder="data.title">
+    <label for="webset-cap">Max Cost Cap (credits, optional)</label>
+    <input id="webset-cap" type="number" step="0.01" min="0" placeholder="1.00">
+    <div class="row">
+      <button id="run-webset-btn" type="button" class="primary">Enrich Selection via Webset</button>
+    </div>
+    <div id="webset-controls" class="row" style="display:none;">
+      <button id="pause-webset-btn" type="button" class="secondary">Pause</button>
+      <button id="resume-webset-btn" type="button" class="secondary">Resume</button>
+      <button id="cancel-webset-btn" type="button" class="secondary">Cancel</button>
+      <button id="export-webset-btn" type="button" class="secondary">Export CSV</button>
+    </div>
+    <div id="webset-msg" class="status" role="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>Extract Proxy &amp; Cache</h2>
+    <label for="proxy-json">X-Proxy-Config (for =APICLAY.EXTRACT)</label>
+    <textarea id="proxy-json" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="save-proxy" type="button" class="primary">Save Proxy</button>
+      <button id="clear-cache" type="button" class="secondary">Clear Cache</button>
+    </div>
+    <div id="cache-info" class="muted"></div>
+    <div id="proxy-msg" class="status" role="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>Discover Marketplace APIs (Free REST)</h2>
+    <label for="search-query">Keyword</label>
+    <input id="search-query" type="text" placeholder="weather, finance, recipes...">
+    <div class="row">
+      <button id="search-btn" type="button" class="primary">Search ApiClay</button>
+    </div>
+    <div id="search-msg" class="status" role="status"></div>
+    <div id="search-results" class="result-list"></div>
+  </div>
+
+  <div class="card">
+    <h2>Scheduled Monitors (/v1/monitors)</h2>
+    <div class="row">
+      <button id="load-monitors-btn" type="button" class="primary">Load Monitors</button>
+    </div>
+    <div id="monitors-msg" class="status" role="status"></div>
+    <div id="monitors-list" class="result-list"></div>
+  </div>
+
+  <div class="card">
+    <h2>Client Apps (Free MCP)</h2>
+    <div class="muted">List, pause, or resume your public <code>app_...</code> Client Apps.</div>
+    <div class="row">
+      <button id="load-apps-btn" type="button" class="primary">Load Client Apps</button>
+      <button id="insert-apps-btn" type="button" class="secondary">Insert =CLIENTAPPS()</button>
+    </div>
+    <div id="apps-msg" class="status" role="status"></div>
+    <div id="apps-list" class="result-list"></div>
+  </div>
+
+  <div class="card">
+    <h2>Formula Quick Reference</h2>
+    <div class="muted"><code>=APICLAY.CALL("vendor/route", "{""q"":""coffee""}", "data.title")</code></div>
+    <div class="muted" style="margin-top:6px;"><code>=APICLAY.EXTRACT(A2, "markdown", "auto")</code></div>
+    <div class="muted" style="margin-top:6px;"><code>=APICLAY.SEARCH("weather", 10)</code></div>
+    <div class="muted" style="margin-top:6px;"><code>=APICLAY.DESCRIBE("vendor")</code></div>
+    <div class="muted" style="margin-top:6px;"><code>=APICLAY.BALANCE()</code></div>
+    <div class="muted" style="margin-top:6px;"><code>=APICLAY.CLIENTAPPS()</code></div>
+    <div class="muted" style="margin-top:8px;">Want to monetize this workbook? Upload Excel/CSV files at <a href="https://apiclay.com/dashboard/company/add" target="_blank" rel="noopener noreferrer">ApiClay Publisher Studio</a>.</div>
+  </div>
+
+  <script src="taskpane.js"></script>
+</body>
+</html>
