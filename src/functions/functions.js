@@ -1,6 +1,6 @@
 /* global CustomFunctions, OfficeRuntime */
 /**
- * ApiClay Excel Custom Functions & SharedRuntime REST + MCP client.
+ * ApiClay for Excel: the custom functions and the client for the ApiClay API.
  *
  * Formulas:
  *   =APICLAY.CALL(route, [paramsJson], [fieldPath])
@@ -10,15 +10,7 @@
  *   =APICLAY.BALANCE()                              -> GET /v1/account/status (free)
  *   =APICLAY.CLIENTAPPS([appId])                    -> POST /v1/mcp (free)
  *
- * SharedRuntime ApiClay REST & MCP methods:
- *   - Catalog:  searchCatalog, describeApi
- *   - Account:  getAccountStatus, getPricingCatalog
- *   - Websets:  createWebset, listWebsets, getWebsetStatus, getWebsetRows,
- *               exportWebsetCsv, controlWebset, enrichValuesWithWebset
- *   - Monitors: listMonitors, createMonitor, updateMonitor, deleteMonitor,
- *               runMonitor, getMonitorDeliveries
- *   - MCP:      callApiViaMcp, listClientApps, createClientApp,
- *               addClientAppRoutes, updateClientApp, callAsClientApp
+ * The task pane uses the same client for the catalog, account, Websets, monitors and Client Apps.
  */
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
@@ -26,13 +18,26 @@
   } else {
     var exported = factory();
     root.ApiClayExcel = exported;
+    // Excel shows our text on the cell's error flag only when the error is a CustomFunctions.Error.
+    var withExcelErrors = function (fn) {
+      return async function () {
+        try {
+          return await fn.apply(null, arguments);
+        } catch (err) {
+          throw new CustomFunctions.Error(
+            CustomFunctions.ErrorCode.invalidValue,
+            String((err && err.message) || err)
+          );
+        }
+      };
+    };
     if (typeof CustomFunctions !== "undefined" && typeof CustomFunctions.associate === "function") {
-      CustomFunctions.associate("CALL", exported.call);
-      CustomFunctions.associate("EXTRACT", exported.extract);
-      CustomFunctions.associate("SEARCH", exported.search);
-      CustomFunctions.associate("DESCRIBE", exported.describe);
-      CustomFunctions.associate("BALANCE", exported.balance);
-      CustomFunctions.associate("CLIENTAPPS", exported.clientApps);
+      CustomFunctions.associate("CALL", withExcelErrors(exported.call));
+      CustomFunctions.associate("EXTRACT", withExcelErrors(exported.extract));
+      CustomFunctions.associate("SEARCH", withExcelErrors(exported.search));
+      CustomFunctions.associate("DESCRIBE", withExcelErrors(exported.describe));
+      CustomFunctions.associate("BALANCE", withExcelErrors(exported.balance));
+      CustomFunctions.associate("CLIENTAPPS", withExcelErrors(exported.clientApps));
     }
   }
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
@@ -44,8 +49,12 @@
   var DEFAULT_PROXY_CONFIG = '{"apiclay":"residential","country":"US","cap_bytes":2000000}';
   var DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
   var MAX_CACHE_ENTRIES = 500;
+  var STORAGE_KEY_CACHE = "apiclay_excel_cache_v1";
+  var MAX_STORED_CACHE_CHARS = 1000000;
   var MAX_EXCEL_CELL_CHARS = 32000;
   var WEBSET_ROWS_PAGE = 500;
+  // A job keeps the first 64 KB of an answer. The rest of its JSON is missing, so no value can be read from it.
+  var CUT_ANSWER = "This answer is over 64 KB, so the value was cut off. Use a formula for this row (GET routes only).";
 
   var FORBIDDEN_PATH_KEYS = {
     __proto__: true,
@@ -89,6 +98,14 @@
     return trimmed;
   }
 
+  /**
+   * ApiClay matches a route exactly as it is listed, so a part such as {id} stays in the address.
+   * Its value is sent as an input with that name.
+   */
+  function routeAddress(route) {
+    return route.replace(/[{}]/g, encodeURIComponent);
+  }
+
   function validateSafeSegment(raw, label) {
     var val = String(raw === undefined || raw === null ? "" : raw).trim();
     var name = label || "segment";
@@ -130,10 +147,6 @@
     return validateSafeSegment(raw, "vendor");
   }
 
-  function validateClientAppVendor(raw) {
-    return validateSafeSegment(raw, "vendor");
-  }
-
   function validateBridgeId(raw, label) {
     return validateSafeSegment(raw, label || "id");
   }
@@ -156,7 +169,7 @@
       if (!r || typeof r !== "object" || Array.isArray(r)) {
         throw new Error("Each route must be an object with vendor, method, and path.");
       }
-      var vendor = validateClientAppVendor(r.vendor);
+      var vendor = validateVendor(r.vendor);
       var method = validateHttpMethod(r.method, "GET");
       var routePath = String(r.path || "").trim();
       if (!routePath) {
@@ -481,8 +494,14 @@
       if (ownCode === "INSUFFICIENT_BALANCE") {
         return "ApiClay credits exhausted (402). Add credits at https://apiclay.com/dashboard/credits.";
       }
-      if (ownCode === "RATE_LIMIT_REACHED") {
+      if (status === 429 && (ownCode === "RATE_LIMIT_REACHED" || ownCode === "POLICY_LIMIT_EXCEEDED")) {
         return "ApiClay rate limit reached (429): " + (detail || "retry shortly.");
+      }
+      if (status === 403 && ownCode && ownCode !== "SOURCE_UNAVAILABLE") {
+        return "ApiClay refused request (403 " + ownCode + ")" + (detail ? ": " + detail : "");
+      }
+      if (ownCode && ownCode !== "SOURCE_UNAVAILABLE") {
+        return "ApiClay HTTP " + status + " (" + ownCode + ")" + (detail ? ": " + detail : "");
       }
       if (status === 401 || status === 402 || status === 403 || status === 429) {
         return "The called API returned HTTP " + status + (detail ? ": " + detail : "") + ". This error came from the upstream API, not your ApiClay account.";
@@ -502,6 +521,37 @@
       return "ApiClay rate limit reached (429): " + (detail || "retry shortly.");
     }
     return "ApiClay HTTP " + status + (detail ? ": " + detail : "");
+  }
+
+  /**
+   * Excel runs written text that begins with "=", "+", "-" or "@" as a formula. An apostrophe in front keeps it
+   * plain text and is not shown in the cell. A negative number such as -5 stays a number.
+   * It also turns codes such as 007, 12E4 or a 16-digit number into another number, so they are kept as text too.
+   */
+  function asPlainCellText(value) {
+    if (typeof value !== "string") return value;
+    if (/^(0\d+|\d{16,}|\d+e\d+)$/i.test(value)) return "'" + value;
+    if (!/^[=+\-@]/.test(value)) return value;
+    if (/^-(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(value)) return value;
+    return "'" + value;
+  }
+
+  /** Finished rows as blocks of neighbouring cells, so no other cell has to be written. A row can hold several values. */
+  function groupFinishedRows(outputs, written) {
+    var blocks = [];
+    var open = null;
+    for (var i = 0; i < outputs.length; i++) {
+      if (!written[i]) {
+        open = null;
+        continue;
+      }
+      if (!open) {
+        open = { start: i, values: [] };
+        blocks.push(open);
+      }
+      open.values.push([].concat(outputs[i]).map(asPlainCellText));
+    }
+    return blocks;
   }
 
   function createDefaultStorage() {
@@ -559,8 +609,94 @@
       cache.set(key, { value: value, expiresAt: clockMs() + cacheTtlMs });
     }
 
+    // Answers that cost credits are also kept on this device, so reopening a workbook within the
+    // cache time does not pay for them again.
+    var cacheGeneration = 0;
+    var runningCalls = new Map();
+    var storedCacheLoad = null;
+    var savingCache = false;
+    var cacheChanged = false;
+
+    function loadStoredCache() {
+      if (!storedCacheLoad) {
+        var generation = cacheGeneration;
+        storedCacheLoad = Promise.resolve()
+          .then(function () { return storage.getItem(STORAGE_KEY_CACHE); })
+          .then(function (raw) {
+            var list = raw ? JSON.parse(raw) : [];
+            if (generation !== cacheGeneration || !Array.isArray(list)) return;
+            for (var i = 0; i < list.length; i++) {
+              var row = list[i];
+              if (Array.isArray(row) && row[2] > clockMs() && row[2] <= clockMs() + cacheTtlMs && !cache.has(row[0])) {
+                cache.set(row[0], { value: row[1], expiresAt: row[2], paid: true });
+              }
+            }
+          })
+          .catch(function () {
+            // A damaged or unavailable store only means that the answers are fetched again.
+          });
+      }
+      return storedCacheLoad;
+    }
+
+    function storedCacheText() {
+      var rows = [];
+      var size = 2;
+      Array.from(cache.entries()).reverse().forEach(function (pair) {
+        if (!pair[1].paid || pair[1].expiresAt <= clockMs()) return;
+        var text = JSON.stringify([pair[0], pair[1].value, pair[1].expiresAt]);
+        if (size + text.length + 1 > MAX_STORED_CACHE_CHARS) return;
+        size += text.length + 1;
+        rows.push(text);
+      });
+      return rows.length > 0 ? "[" + rows.reverse().join(",") + "]" : "";
+    }
+
+    async function saveStoredCache() {
+      cacheChanged = true;
+      if (savingCache) return;
+      savingCache = true;
+      try {
+        while (cacheChanged) {
+          cacheChanged = false;
+          var text = storedCacheText();
+          if (text) await storage.setItem(STORAGE_KEY_CACHE, text);
+          else await storage.removeItem(STORAGE_KEY_CACHE);
+        }
+      } catch (_) {
+        // The answers stay available in memory.
+      } finally {
+        savingCache = false;
+      }
+    }
+
+    /** Cells that need the same answer at the same moment share one call. `makeCall` returns { value, keep }. */
+    function sharePaidCall(key, makeCall) {
+      var running = runningCalls.get(key);
+      if (running) return running;
+      var generation = cacheGeneration;
+      running = (async function () {
+        try {
+          var result = await makeCall();
+          if (result.keep && generation === cacheGeneration) {
+            cacheSet(key, result.value);
+            cache.get(key).paid = true;
+            saveStoredCache();
+          }
+          return result;
+        } finally {
+          if (runningCalls.get(key) === running) runningCalls.delete(key);
+        }
+      })();
+      runningCalls.set(key, running);
+      return running;
+    }
+
     function clearCache() {
+      cacheGeneration++;
       cache.clear();
+      runningCalls.clear();
+      saveStoredCache();
     }
 
     function getCacheStats() {
@@ -600,18 +736,6 @@
       return {
         configured: Boolean(key),
         maskedKey: maskKey(key || ""),
-        proxyConfig: summary.mode === "own" ? "" : proxy,
-        proxySummary: summary,
-      };
-    }
-
-    async function setProxyConfig(proxyJson) {
-      var normalized = validateProxyConfig(proxyJson);
-      await storage.setItem(STORAGE_KEY_PROXY, normalized);
-      clearCache();
-      var summary = getProxySummary(normalized);
-      return {
-        proxyConfig: summary.mode === "own" ? "" : normalized,
         proxySummary: summary,
       };
     }
@@ -765,106 +889,80 @@
       return data;
     }
 
-    async function call(route, paramsJson, fieldPath, options) {
-      var opts = options && typeof options === "object" ? options : {};
-      var asyncMode = opts.asyncMode === true;
-      var cleanRoute = normalizeRoute(route);
-      var qs = serializeQuery(paramsJson);
-      var url = BASE_URL + "/v1/api/" + cleanRoute + (qs ? "?" + qs : "");
+    /** Sends one paid request. Returns { text }, or { notice } when the answer is a file and not text. */
+    async function requestText(url, init) {
+      init.headers.Authorization = "Bearer " + (await requireApiKey());
+      var res = await fetchImpl(url, init);
+      var contentType = getContentTypeHeader(res);
+      if (!res.ok) {
+        throw new Error(formatHttpError(res.status, await res.text(), true));
+      }
+      if (!isTextContentType(contentType)) {
+        return { notice: await readBinaryNotice(res, contentType) };
+      }
+      return { text: await res.text() };
+    }
+
+    /** Calls a route. A GET answer is remembered for the cache time, a POST answer is not. */
+    async function callRoute(route, inputs, method) {
+      var url = BASE_URL + "/v1/api/" + routeAddress(normalizeRoute(route));
+      var init = { method: "GET", headers: { Accept: "application/json, text/plain;q=0.9" } };
+      if (method === "POST") {
+        init.method = "POST";
+        init.headers["Content-Type"] = "application/json";
+        init.body = JSON.stringify(inputs || {});
+        return ask();
+      }
+      var qs = serializeQuery(inputs);
+      if (qs) url += "?" + qs;
       var cacheKey = "call:" + url;
+      await loadStoredCache();
+      var cached = cacheGet(cacheKey);
+      return cached !== null ? { value: cached, saved: true } : sharePaidCall(cacheKey, ask);
 
-      var payload = asyncMode ? null : cacheGet(cacheKey);
-      if (payload === null) {
-        var apiKey = await requireApiKey();
-        var reqHeaders = {
-          Authorization: "Bearer " + apiKey,
-          Accept: "application/json, text/plain;q=0.9",
-        };
-        if (asyncMode) {
-          reqHeaders["X-ApiClay-Async"] = "true";
-        }
-        var res = await fetchImpl(url, {
-          method: "GET",
-          headers: reqHeaders,
-        });
-        var contentType = getContentTypeHeader(res);
-        if (!res.ok) {
-          throw new Error(formatHttpError(res.status, await res.text(), true));
-        }
-        if (!isTextContentType(contentType)) {
-          return await readBinaryNotice(res, contentType);
-        }
-        var text = await res.text();
+      async function ask() {
+        var got = await requestText(url, init);
+        if (got.notice) return got;
         try {
-          payload = JSON.parse(text);
+          return { value: JSON.parse(got.text), keep: true };
         } catch (_) {
-          payload = text;
-        }
-        if (!asyncMode) {
-          cacheSet(cacheKey, payload);
+          return { value: got.text, keep: true };
         }
       }
-
-      var extracted = extractFieldPath(payload, fieldPath);
-      return formatScalar(extracted);
     }
 
-    async function getAsyncRun(runId) {
-      var id = validateBridgeId(runId, "runId");
-      return fetchV1Json("GET", "/v1/api/apiclay/runs/" + id, null, null);
+    async function call(route, paramsJson, fieldPath) {
+      var got = await callRoute(route, paramsJson, "GET");
+      return got.notice || formatScalar(extractFieldPath(got.value, fieldPath));
     }
 
-    async function cancelAsyncRun(runId) {
-      var id = validateBridgeId(runId, "runId");
-      return fetchV1Json("DELETE", "/v1/api/apiclay/runs/" + id, null, null);
-    }
-
-    async function approveAsyncRun(runId, payload) {
-      var id = validateBridgeId(runId, "runId");
-      if (payload !== undefined && (typeof payload !== "object" || payload === null || Array.isArray(payload))) {
-        throw new Error("Approval payload must be an object.");
-      }
-      return fetchV1Json("POST", "/v1/api/apiclay/runs/" + id + "/approve", payload || {}, null);
+    /** Reads a web page. `only` can hold a CSS selector and the fields to take from the page. */
+    async function readPage(url, format, renderMode, only) {
+      var endpoint = BASE_URL + "/v1/api/apiclay/extract?url=" + encodeURIComponent(validateExtractUrl(url));
+      var proxy = validateProxyConfig(await storage.getItem(STORAGE_KEY_PROXY));
+      var headers = {
+        "X-ApiClay-Html": validateHeaderValue(String(format || "markdown").toLowerCase(), "format"),
+        "X-ApiClay-Render": validateHeaderValue(String(renderMode || "auto").toLowerCase(), "renderMode"),
+      };
+      if (only && only.selector) headers["X-ApiClay-Html-Selector"] = validateHeaderValue(only.selector, "CSS selector");
+      if (only && only.fields) headers["X-ApiClay-Extract"] = JSON.stringify(only.fields);
+      var cacheKey = "extract:" + JSON.stringify(headers) + ":" + proxyCacheFingerprint(proxy) + ":" + endpoint;
+      headers["X-Proxy-Config"] = proxy;
+      await loadStoredCache();
+      var cached = cacheGet(cacheKey);
+      if (cached !== null) return { value: cached };
+      return sharePaidCall(cacheKey, async function () {
+        var got = await requestText(endpoint, { method: "GET", headers: headers });
+        return got.notice ? got : { value: got.text, keep: true };
+      });
     }
 
     async function extract(url, format, renderMode) {
-      var cleanUrl = validateExtractUrl(url);
-      var cleanFormat = validateHeaderValue(format ? String(format).trim().toLowerCase() : "markdown", "format");
-      var cleanRender = validateHeaderValue(renderMode ? String(renderMode).trim().toLowerCase() : "auto", "renderMode");
-
-      var storedProxy = await storage.getItem(STORAGE_KEY_PROXY);
-      var proxyHeader = validateProxyConfig(storedProxy || DEFAULT_PROXY_CONFIG);
-      var endpoint = BASE_URL + "/v1/api/apiclay/extract?url=" + encodeURIComponent(cleanUrl);
-      var cacheKey = "extract:" + cleanFormat + ":" + cleanRender + ":" + proxyCacheFingerprint(proxyHeader) + ":" + endpoint;
-      var cached = cacheGet(cacheKey);
-      if (cached !== null) {
-        return truncateForExcel(cached);
-      }
-
-      var apiKey = await requireApiKey();
-
-      var res = await fetchImpl(endpoint, {
-        method: "GET",
-        headers: {
-          Authorization: "Bearer " + apiKey,
-          "X-Proxy-Config": proxyHeader,
-          "X-ApiClay-Html": cleanFormat,
-          "X-ApiClay-Render": cleanRender,
-        },
-      });
-      var contentType = getContentTypeHeader(res);
-      if (!res.ok) {
-        throw new Error(formatHttpError(res.status, await res.text(), false));
-      }
-      if (!isTextContentType(contentType)) {
-        return await readBinaryNotice(res, contentType);
-      }
-      var text = await res.text();
-      cacheSet(cacheKey, text);
-      return truncateForExcel(text);
+      var got = await readPage(url, format, renderMode);
+      return got.notice || truncateForExcel(got.value);
     }
 
-    async function searchCatalog(query, limit, category, datasourceType) {
+    async function searchCatalog(query, limit) {
       var q = query === undefined || query === null ? "" : String(query).trim();
       var lim = 10;
       if (limit !== undefined && limit !== null && limit !== "") {
@@ -875,8 +973,6 @@
       }
       var params = { limit: lim };
       if (q) params.q = q;
-      if (category && String(category).trim()) params.category = String(category).trim();
-      if (datasourceType && String(datasourceType).trim()) params.datasource_type = String(datasourceType).trim();
       var qs = serializeQuery(params);
       return fetchV1Json("GET", "/v1/catalog/search" + (qs ? "?" + qs : ""), null, "catalog:search:" + qs);
     }
@@ -923,41 +1019,12 @@
       return rows;
     }
 
-    async function getAccountStatus(tz, includeAnalytics, days, startDate) {
-      var params = {};
-      if (tz && typeof tz === "object" && !Array.isArray(tz)) {
-        var opts = tz;
-        tz = opts.tz;
-        includeAnalytics = opts.includeAnalytics !== undefined ? opts.includeAnalytics : opts.include_analytics;
-        days = opts.days;
-        startDate = opts.startDate !== undefined ? opts.startDate : opts.start_date;
-      }
-      if (tz && String(tz).trim()) params.tz = String(tz).trim();
-      if (includeAnalytics) params.include_analytics = "1";
-      if (days !== undefined && days !== null && days !== "") {
-        if (typeof days === "boolean" || !Number.isInteger(Number(days)) || Number(days) < 1 || Number(days) > 7) {
-          throw new Error("days must be an integer between 1 and 7.");
-        }
-        params.days = Number(days);
-      }
-      if (startDate !== undefined && startDate !== null && String(startDate).trim()) {
-        var rawDate = String(startDate).trim();
-        if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(rawDate)) {
-          throw new Error("startDate must be in YYYY-MM-DD format.");
-        }
-        var cleanDate = rawDate.slice(0, 10);
-        var parsedDate = new Date(cleanDate + "T00:00:00Z");
-        if (isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== cleanDate) {
-          throw new Error("startDate must be a valid calendar date in YYYY-MM-DD format.");
-        }
-        params.start_date = cleanDate;
-      }
-      var qs = serializeQuery(params);
-      return fetchV1Json("GET", "/v1/account/status" + (qs ? "?" + qs : ""), null, null);
+    async function getAccountStatus() {
+      return fetchV1Json("GET", "/v1/account/status?tz=UTC", null, null);
     }
 
     async function balance() {
-      var status = await getAccountStatus("UTC", false);
+      var status = await getAccountStatus();
       return status && status.balance !== undefined ? Number(status.balance) : 0;
     }
 
@@ -1057,10 +1124,9 @@
       var mode = options.mode === "extract" ? "extract" : "route";
       var rowCount = parseInt(options.rowCount, 10);
       var valueIndices = Array.isArray(options.valueIndices) ? options.valueIndices : [];
-      var existingOutputs = Array.isArray(options.existingOutputs) ? options.existingOutputs : null;
+      // With a list of paths, each finished row is a list of values. Each path fills one column.
+      var fieldPaths = Array.isArray(options.fieldPaths) ? options.fieldPaths : null;
       if (isNaN(rowCount) || rowCount < 0) rowCount = valueIndices.length;
-      var maxPages = parseInt(options.maxPages, 10);
-      if (isNaN(maxPages) || maxPages < 1) maxPages = MAX_WEBSET_ROW_PAGES;
 
       var detail = options.detail || null;
       var status = options.status ? String(options.status) : "";
@@ -1073,7 +1139,7 @@
       var outputs = [];
       var written = [];
       for (var i = 0; i < rowCount; i++) {
-        outputs.push(existingOutputs && i < existingOutputs.length ? existingOutputs[i] : "");
+        outputs.push("");
         written.push(false);
       }
 
@@ -1094,6 +1160,10 @@
         status === "failed";
       var hasWriteTarget = valueIndices.length > 0 || rowCount > 0;
 
+      function valueAt(result, path) {
+        return formatScalar(mode === "route" ? extractFieldPath(result, path) : result);
+      }
+
       var processed = !isTerminal || !hasWriteTarget ? countDone : 0;
       var succeeded = !isTerminal || !hasWriteTarget ? countOk : 0;
       var failed = !isTerminal || !hasWriteTarget ? countFailed : 0;
@@ -1107,7 +1177,7 @@
         var seenCount = 0;
         var pageCount = 0;
 
-        while (pageCount < maxPages && (totalExpected === 0 || seenCount < totalExpected)) {
+        while (pageCount < MAX_WEBSET_ROW_PAGES && (totalExpected === 0 || seenCount < totalExpected)) {
           if (seenOffsets[String(nextOffset)]) break;
           seenOffsets[String(nextOffset)] = true;
           pageCount++;
@@ -1134,14 +1204,15 @@
               continue;
             }
             processed++;
-            if (item.error || item.status === "failed") {
+            var cut = mode === "route" && item.truncated && typeof item.result === "string" && (fieldPaths || [options.fieldPath]).some(Boolean);
+            if (item.error || item.status === "failed" || cut) {
               failed++;
-              outputs[origIdx] = "ERROR: " + String(item.error || "Row failed");
+              var reason = "ERROR: " + String(item.error || (cut ? CUT_ANSWER : "Row failed"));
+              outputs[origIdx] = fieldPaths ? fieldPaths.map(function (_path, n) { return n ? "" : reason; }) : reason;
               written[origIdx] = true;
             } else {
-              var extracted = mode === "route" ? extractFieldPath(item.result, options.fieldPath) : item.result;
               succeeded++;
-              outputs[origIdx] = formatScalar(extracted);
+              outputs[origIdx] = fieldPaths ? fieldPaths.map(valueAt.bind(null, item.result)) : valueAt(item.result, options.fieldPath);
               written[origIdx] = true;
             }
           }
@@ -1173,18 +1244,21 @@
       };
     }
 
+    /** How a job reads web pages, with the proxy that is saved in the task pane. */
+    async function pageJobSettings(format, renderMode, selector) {
+      var settings = {
+        output_mode: validateHeaderValue(String(format || "markdown").toLowerCase(), "format"),
+        render_mode: validateHeaderValue(String(renderMode || "auto").toLowerCase(), "renderMode"),
+        proxy: toWebsetProxyConfig(await storage.getItem(STORAGE_KEY_PROXY)),
+      };
+      if (selector) settings.html_selector = validateHeaderValue(selector, "CSS selector");
+      return settings;
+    }
+
     async function enrichValuesWithWebset(options) {
       options = options || {};
       var values = Array.isArray(options.values) ? options.values : [];
-      var existingOutputs = Array.isArray(options.existingOutputs) ? options.existingOutputs : null;
       var mode = options.mode === "extract" ? "extract" : "route";
-      var concurrency = 8;
-      if (options.concurrency !== undefined && options.concurrency !== null && options.concurrency !== "") {
-        if (typeof options.concurrency === "boolean" || !Number.isInteger(Number(options.concurrency)) || Number(options.concurrency) < 1) {
-          throw new Error("concurrency must be a positive integer.");
-        }
-        concurrency = Number(options.concurrency);
-      }
       var seedRows = [];
       var valueIndices = [];
       var skipped = 0;
@@ -1204,19 +1278,17 @@
         valueIndices.push(i);
       }
 
-      var outputs = values.map(function (_, idx) {
-        return existingOutputs && idx < existingOutputs.length ? existingOutputs[idx] : "";
-      });
+      var outputs = values.map(function () { return ""; });
       var written = values.map(function () { return false; });
       if (seedRows.length === 0) {
         return { websetId: "", status: "done", processed: 0, succeeded: 0, skipped: skipped, failed: 0, valueIndices: [], outputs: outputs, written: written };
       }
 
       var body = {
-        name: String(options.jobName || ("Excel " + mode + " (" + seedRows.length + " rows)")),
+        name: "Excel " + mode + " (" + seedRows.length + " rows)",
         kind: mode,
         rows: seedRows,
-        concurrency: concurrency,
+        concurrency: 8,
       };
       if (options.maxCostCredits !== undefined && options.maxCostCredits !== null && options.maxCostCredits !== "") {
         if (typeof options.maxCostCredits === "boolean") throw new Error("maxCostCredits must be a positive number.");
@@ -1226,32 +1298,26 @@
       }
 
       if (mode === "extract") {
-        var storedProxy = await storage.getItem(STORAGE_KEY_PROXY);
-        var fmt = validateHeaderValue(String(options.format || "markdown").trim().toLowerCase(), "format");
-        body.extract = {
-          output_mode: fmt,
-          render_mode: validateHeaderValue(String(options.renderMode || "auto").trim().toLowerCase(), "renderMode"),
-          proxy: toWebsetProxyConfig(storedProxy || DEFAULT_PROXY_CONFIG),
-        };
+        body.extract = await pageJobSettings(options.format, options.renderMode);
       } else {
         var norm = normalizeRoute(options.route);
         var slash = norm.indexOf("/");
         var paramName = String(options.paramName || "q").trim();
         if (!paramName) throw new Error("paramName is required for route enrichment.");
-        body.target = { vendor: norm.slice(0, slash), path: "/" + norm.slice(slash + 1), method: "GET" };
+        body.target = { vendor: norm.slice(0, slash), path: "/" + routeAddress(norm.slice(slash + 1)), method: "GET" };
         body.mapping = [{ column: "input", target: "query", name: paramName }];
       }
 
       var created = await createWebset(body);
       var websetId = validateBridgeId(created.webset_id || (created.webset && created.webset.webset_id), "webset_id");
-      var pollLimit = parseInt(options.maxPollAttempts, 10);
-      if (isNaN(pollLimit) || pollLimit < 1) pollLimit = 24;
+      // The rows of the sheet are remembered before the wait, in case the panel is closed.
+      if (options.onCreated) await options.onCreated(websetId, valueIndices);
       var pollDelay = parseInt(options.pollDelayMs, 10);
       if (isNaN(pollDelay) || pollDelay < 0) pollDelay = 1500;
 
       var detail = created.webset || created;
       var status = String(detail.status || "queued");
-      for (var a = 0; a < pollLimit; a++) {
+      for (var a = 0; a < 24; a++) {
         if (status === "done" || status === "completed" || status === "failed" || status === "cancelled" || status === "paused") break;
         if (pollDelay > 0) await sleepMs(pollDelay);
         var polled = await getWebsetStatus(websetId);
@@ -1265,11 +1331,9 @@
         fieldPath: options.fieldPath,
         rowCount: values.length,
         valueIndices: valueIndices,
-        existingOutputs: existingOutputs,
         initialSkipped: skipped,
         status: status,
         detail: detail,
-        maxPages: options.maxPages,
       });
     }
 
@@ -1398,139 +1462,14 @@
       return callMcpTool("apiclay_client_app_create", args, null);
     }
 
-    async function addClientAppRoutes(options) {
-      options = options || {};
-      var args = { app_id: validateAppId(options.appId || options.app_id) };
-      if (options.routes && options.routes.length > 0) args.routes = validateClientAppRoutes(options.routes);
-      var origins = options.webOrigins || options.web_origins;
-      if (origins && origins.length > 0) args.web_origins = validateWebOrigins(origins);
-      if (!args.routes && !args.web_origins) throw new Error("Provide routes or web_origins to add.");
-      return callMcpTool("apiclay_client_app_add", args, null);
-    }
-
-    async function updateClientApp(options) {
-      options = options || {};
-      var args = { app_id: validateAppId(options.appId || options.app_id) };
-      if (typeof options.paused === "boolean") args.paused = options.paused;
-      var remRoutes = options.removeRoutes || options.remove_routes;
-      if (remRoutes && remRoutes.length > 0) args.remove_routes = validateClientAppRoutes(remRoutes);
-      var remOrigins = options.removeWebOrigins || options.remove_web_origins;
-      if (remOrigins && remOrigins.length > 0) args.remove_web_origins = validateWebOrigins(remOrigins);
-      var localLim = options.localCallsPerHour !== undefined ? options.localCallsPerHour : options.local_calls_per_hour;
-      if (localLim !== undefined && localLim !== null && localLim !== "") {
-        if (typeof localLim === "boolean") {
-          throw new Error("local_calls_per_hour must be a non-negative integer.");
-        }
-        var parsedLim = Number(localLim);
-        if (!Number.isInteger(parsedLim) || parsedLim < 0) {
-          throw new Error("local_calls_per_hour must be a non-negative integer.");
-        }
-        args.local_calls_per_hour = parsedLim;
-      }
-      var alert = options.spendAlertCreditsPerDay !== undefined ? options.spendAlertCreditsPerDay : options.spend_alert_credits_per_day;
-      if (alert !== undefined && alert !== null && alert !== "") {
-        if (typeof alert === "boolean") {
-          throw new Error("spend_alert_credits_per_day must be a non-negative number.");
-        }
-        var parsedAlert = Number(alert);
-        if (!Number.isFinite(parsedAlert) || parsedAlert < 0) throw new Error("spend_alert_credits_per_day must be a non-negative number.");
-        args.spend_alert_credits_per_day = parsedAlert;
-      }
-      if (Object.keys(args).length <= 1) throw new Error("Provide at least one field to update.");
-      return callMcpTool("apiclay_client_app_update", args, null);
-    }
-
-    async function callApiViaMcp(options) {
-      options = options || {};
-      var vendor = validateVendor(options.vendor);
-      var routePath = String(options.path || "").trim();
-      if (!routePath) throw new Error("path is required.");
-      normalizeRoute(vendor + "/" + routePath.replace(/^\/+/, ""));
-      var method = validateHttpMethod(options.method, "GET");
-      var args = { vendor: vendor, path: routePath, method: method };
-      if (options.query !== undefined && options.query !== null) {
-        if (typeof options.query !== "object" || Array.isArray(options.query)) {
-          throw new Error("query must be a plain object.");
-        }
-        var cleanQuery = {};
-        var qKeys = Object.keys(options.query);
-        for (var i = 0; i < qKeys.length; i++) {
-          var qv = options.query[qKeys[i]];
-          if (qv !== undefined && qv !== null) cleanQuery[qKeys[i]] = String(qv);
-        }
-        args.query = cleanQuery;
-      }
-      if (options.body !== undefined && options.body !== null) {
-        if (method === "GET" || method === "HEAD") {
-          throw new Error("Cannot send a request body with " + method + ". Use query parameters or choose POST/PUT/PATCH.");
-        }
-        if (typeof options.body !== "object" || Array.isArray(options.body)) {
-          throw new Error("body must be a JSON object.");
-        }
-        args.body = options.body;
-      }
-      if (options.headers !== undefined && options.headers !== null) {
-        if (typeof options.headers !== "object" || Array.isArray(options.headers)) {
-          throw new Error("headers must be a plain object.");
-        }
-        var cleanHeaders = {};
-        var hKeys = Object.keys(options.headers);
-        for (var j = 0; j < hKeys.length; j++) {
-          var hk = String(hKeys[j]).trim();
-          var lower = hk.toLowerCase();
-          if (lower === "authorization" || lower === "token" || lower === "cookie" || lower === "host") {
-            throw new Error("Header '" + hk + "' cannot be forwarded via apiclay_call_api.");
-          }
-          var hv = options.headers[hKeys[j]];
-          if (hv !== undefined && hv !== null) {
-            var hvStr = String(hv);
-            if (/[\r\n\x00]/.test(hk + hvStr)) throw new Error("Invalid header characters.");
-            cleanHeaders[hk] = hvStr;
-          }
-        }
-        args.headers = cleanHeaders;
-      }
-      return callMcpTool("apiclay_call_api", args, null);
-    }
-
-    async function callAsClientApp(options) {
-      options = options || {};
-      var appId = validateAppId(options.appId || options.app_id);
-      var vendor = validateClientAppVendor(options.vendor);
-      var routePath = String(options.path || "").trim();
-      if (!routePath) throw new Error("path is required.");
-      normalizeRoute(vendor + "/" + routePath.replace(/^\/+/, ""));
-      var method = validateHttpMethod(options.method, "GET");
-      var args = { app_id: appId, vendor: vendor, path: routePath, method: method };
-      if (options.query !== undefined && options.query !== null) {
-        if (typeof options.query !== "object" || Array.isArray(options.query)) {
-          throw new Error("query must be a plain object.");
-        }
-        var cleanQuery = {};
-        var qKeys = Object.keys(options.query);
-        for (var i = 0; i < qKeys.length; i++) {
-          var qv = options.query[qKeys[i]];
-          if (qv !== undefined && qv !== null) cleanQuery[qKeys[i]] = String(qv);
-        }
-        args.query = cleanQuery;
-      }
-      if (options.body !== undefined && options.body !== null) {
-        if (method === "GET" || method === "HEAD") {
-          throw new Error("Cannot send a request body with " + method + ". Use query parameters or choose POST/PUT/PATCH.");
-        }
-        if (typeof options.body !== "object" || Array.isArray(options.body)) {
-          throw new Error("body must be a JSON object.");
-        }
-        args.body = options.body;
-      }
-      return callMcpTool("apiclay_client_app_call", args, null);
+    async function setClientAppPaused(appId, paused) {
+      return callMcpTool("apiclay_client_app_update", { app_id: validateAppId(appId), paused: Boolean(paused) }, null);
     }
 
     return {
       call: call,
-      getAsyncRun: getAsyncRun,
-      cancelAsyncRun: cancelAsyncRun,
-      approveAsyncRun: approveAsyncRun,
+      callRoute: callRoute,
+      readPage: readPage,
       extract: extract,
       search: search,
       searchCatalog: searchCatalog,
@@ -1543,101 +1482,44 @@
       listWebsets: listWebsets,
       getWebsetStatus: getWebsetStatus,
       getWebsetRows: getWebsetRows,
-      exportWebset: exportWebset,
       exportWebsetCsv: exportWebsetCsv,
       exportWebsetJsonl: exportWebsetJsonl,
       controlWebset: controlWebset,
       deleteWebset: deleteWebset,
       fetchWebsetCompletedRows: fetchWebsetCompletedRows,
+      pageJobSettings: pageJobSettings,
       enrichValuesWithWebset: enrichValuesWithWebset,
       listMonitors: listMonitors,
       createMonitor: createMonitor,
-      updateMonitor: updateMonitor,
       setMonitorActive: setMonitorActive,
       deleteMonitor: deleteMonitor,
       runMonitor: runMonitor,
       getMonitorDeliveries: getMonitorDeliveries,
       clientApps: clientApps,
-      callApiViaMcp: callApiViaMcp,
       listClientApps: listClientApps,
       createClientApp: createClientApp,
-      addClientAppRoutes: addClientAppRoutes,
-      updateClientApp: updateClientApp,
-      callAsClientApp: callAsClientApp,
+      setClientAppPaused: setClientAppPaused,
       setApiKey: setApiKey,
       clearApiKey: clearApiKey,
       getApiKeyStatus: getApiKeyStatus,
-      setProxyConfig: setProxyConfig,
       saveProxySettings: saveProxySettings,
       clearCache: clearCache,
       getCacheStats: getCacheStats,
     };
   }
 
-  var defaultRuntime = createApiClayExcelRuntime();
-
-  return {
-    BASE_URL: BASE_URL,
-    DEFAULT_PROXY_CONFIG: DEFAULT_PROXY_CONFIG,
+  return Object.assign({
     normalizeRoute: normalizeRoute,
-    validateVendor: validateVendor,
-    validateClientAppVendor: validateClientAppVendor,
+    routeAddress: routeAddress,
     validateBridgeId: validateBridgeId,
-    validateAppId: validateAppId,
     validateExtractUrl: validateExtractUrl,
-    validateOwnProxyHost: validateOwnProxyHost,
-    getProxySummary: getProxySummary,
-    validateProxyConfig: validateProxyConfig,
     toWebsetProxyConfig: toWebsetProxyConfig,
     extractFieldPath: extractFieldPath,
-    serializeQuery: serializeQuery,
-    isTextContentType: isTextContentType,
+    formatScalar: formatScalar,
     formatIsoTimestamp: formatIsoTimestamp,
     formatHttpError: formatHttpError,
+    asPlainCellText: asPlainCellText,
+    groupFinishedRows: groupFinishedRows,
     createApiClayExcelRuntime: createApiClayExcelRuntime,
-    call: defaultRuntime.call,
-    getAsyncRun: defaultRuntime.getAsyncRun,
-    cancelAsyncRun: defaultRuntime.cancelAsyncRun,
-    approveAsyncRun: defaultRuntime.approveAsyncRun,
-    extract: defaultRuntime.extract,
-    search: defaultRuntime.search,
-    searchCatalog: defaultRuntime.searchCatalog,
-    describe: defaultRuntime.describe,
-    describeApi: defaultRuntime.describeApi,
-    balance: defaultRuntime.balance,
-    getAccountStatus: defaultRuntime.getAccountStatus,
-    getPricingCatalog: defaultRuntime.getPricingCatalog,
-    createWebset: defaultRuntime.createWebset,
-    listWebsets: defaultRuntime.listWebsets,
-    getWebsetStatus: defaultRuntime.getWebsetStatus,
-    getWebsetRows: defaultRuntime.getWebsetRows,
-    exportWebset: defaultRuntime.exportWebset,
-    exportWebsetCsv: defaultRuntime.exportWebsetCsv,
-    exportWebsetJsonl: defaultRuntime.exportWebsetJsonl,
-    controlWebset: defaultRuntime.controlWebset,
-    deleteWebset: defaultRuntime.deleteWebset,
-    fetchWebsetCompletedRows: defaultRuntime.fetchWebsetCompletedRows,
-    enrichValuesWithWebset: defaultRuntime.enrichValuesWithWebset,
-    listMonitors: defaultRuntime.listMonitors,
-    createMonitor: defaultRuntime.createMonitor,
-    updateMonitor: defaultRuntime.updateMonitor,
-    setMonitorActive: defaultRuntime.setMonitorActive,
-    deleteMonitor: defaultRuntime.deleteMonitor,
-    runMonitor: defaultRuntime.runMonitor,
-    getMonitorDeliveries: defaultRuntime.getMonitorDeliveries,
-    clientApps: defaultRuntime.clientApps,
-    callApiViaMcp: defaultRuntime.callApiViaMcp,
-    listClientApps: defaultRuntime.listClientApps,
-    createClientApp: defaultRuntime.createClientApp,
-    addClientAppRoutes: defaultRuntime.addClientAppRoutes,
-    updateClientApp: defaultRuntime.updateClientApp,
-    callAsClientApp: defaultRuntime.callAsClientApp,
-    setApiKey: defaultRuntime.setApiKey,
-    clearApiKey: defaultRuntime.clearApiKey,
-    getApiKeyStatus: defaultRuntime.getApiKeyStatus,
-    setProxyConfig: defaultRuntime.setProxyConfig,
-    saveProxySettings: defaultRuntime.saveProxySettings,
-    clearCache: defaultRuntime.clearCache,
-    getCacheStats: defaultRuntime.getCacheStats,
-  };
+  }, createApiClayExcelRuntime());
 });

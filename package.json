@@ -1,7 +1,7 @@
 {
   "name": "@apiclay/excel-addin",
-  "version": "1.0.0",
-  "description": "Microsoft Excel Office Add-in for ApiClay. Connect 1,500+ REST APIs, extract webpages to Markdown or JSON, run bulk Websets, track live balances and pricing, and manage Monitors and Client Apps from Excel.",
+  "version": "1.1.0",
+  "description": "Excel add-in that imports REST API data with formulas, tables and bulk jobs, scrapes webpages into rows, and watches values for changes.",
   "author": {
     "name": "ApiClay Team",
     "email": "hello@apiclay.com",
@@ -19,7 +19,9 @@
   "keywords": [
     "apiclay",
     "excel",
+    "excel-addin",
     "office-addin",
+    "json-to-excel",
     "custom-functions",
     "rest-api",
     "api-connector",

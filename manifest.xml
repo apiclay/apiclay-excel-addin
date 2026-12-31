@@ -7,13 +7,13 @@
   xsi:type="TaskPaneApp">
 
   <Id>8f6c4a32-7c9e-4c68-9f5c-3e72b9c71a40</Id>
-  <Version>1.0.0.0</Version>
+  <Version>1.1.0.0</Version>
   <ProviderName>ApiClay Team</ProviderName>
   <DefaultLocale>en-US</DefaultLocale>
   <DisplayName DefaultValue="ApiClay for Excel"/>
-  <Description DefaultValue="Connect 1,500+ REST APIs, extract live webpages to Markdown or JSON, search the marketplace, and manage Client Apps directly inside Excel formulas."/>
-  <IconUrl DefaultValue="https://apiclay.com/static/excel-addin/assets/icon-32.png"/>
-  <HighResolutionIconUrl DefaultValue="https://apiclay.com/static/excel-addin/assets/icon-64.png"/>
+  <Description DefaultValue="Import REST API data into Excel with formulas, tables and bulk jobs. Read webpages as text, Markdown or JSON, and watch values for changes."/>
+  <IconUrl DefaultValue="https://apiclay.com/static/excel-addin/v1/assets/icon-32.png"/>
+  <HighResolutionIconUrl DefaultValue="https://apiclay.com/static/excel-addin/v1/assets/icon-64.png"/>
   <SupportUrl DefaultValue="https://apiclay.com/contact"/>
 
   <AppDomains>
@@ -29,11 +29,12 @@
     <Sets DefaultMinVersion="1.1">
       <Set Name="CustomFunctionsRuntime" MinVersion="1.1"/>
       <Set Name="SharedRuntime" MinVersion="1.1"/>
+      <Set Name="ExcelApi" MinVersion="1.9"/>
     </Sets>
   </Requirements>
 
   <DefaultSettings>
-    <SourceLocation DefaultValue="https://apiclay.com/static/excel-addin/src/taskpane/taskpane.html"/>
+    <SourceLocation DefaultValue="https://apiclay.com/static/excel-addin/v1/src/taskpane/taskpane.html"/>
   </DefaultSettings>
 
   <Permissions>ReadWriteDocument</Permissions>
@@ -104,15 +105,15 @@
 
     <Resources>
       <bt:Images>
-        <bt:Image id="Icon.16x16" DefaultValue="https://apiclay.com/static/excel-addin/assets/icon-16.png"/>
-        <bt:Image id="Icon.32x32" DefaultValue="https://apiclay.com/static/excel-addin/assets/icon-32.png"/>
-        <bt:Image id="Icon.80x80" DefaultValue="https://apiclay.com/static/excel-addin/assets/icon-80.png"/>
+        <bt:Image id="Icon.16x16" DefaultValue="https://apiclay.com/static/excel-addin/v1/assets/icon-16.png"/>
+        <bt:Image id="Icon.32x32" DefaultValue="https://apiclay.com/static/excel-addin/v1/assets/icon-32.png"/>
+        <bt:Image id="Icon.80x80" DefaultValue="https://apiclay.com/static/excel-addin/v1/assets/icon-80.png"/>
       </bt:Images>
       <bt:Urls>
         <bt:Url id="GetStarted.LearnMoreUrl" DefaultValue="https://apiclay.com/discover"/>
-        <bt:Url id="Taskpane.Url" DefaultValue="https://apiclay.com/static/excel-addin/src/taskpane/taskpane.html"/>
-        <bt:Url id="Functions.Script.Url" DefaultValue="https://apiclay.com/static/excel-addin/src/functions/functions.js"/>
-        <bt:Url id="Functions.Metadata.Url" DefaultValue="https://apiclay.com/static/excel-addin/src/functions/functions.json"/>
+        <bt:Url id="Taskpane.Url" DefaultValue="https://apiclay.com/static/excel-addin/v1/src/taskpane/taskpane.html"/>
+        <bt:Url id="Functions.Script.Url" DefaultValue="https://apiclay.com/static/excel-addin/v1/src/functions/functions.js"/>
+        <bt:Url id="Functions.Metadata.Url" DefaultValue="https://apiclay.com/static/excel-addin/v1/src/functions/functions.json"/>
       </bt:Urls>
       <bt:ShortStrings>
         <bt:String id="Functions.Namespace" DefaultValue="APICLAY"/>
@@ -122,7 +123,7 @@
       </bt:ShortStrings>
       <bt:LongStrings>
         <bt:String id="GetStarted.Description" DefaultValue="Connect your ApiClay API key to call marketplace APIs with =APICLAY.CALL, extract webpages with =APICLAY.EXTRACT, and search APIs with =APICLAY.SEARCH."/>
-        <bt:String id="TaskpaneButton.Tooltip" DefaultValue="Configure your ApiClay API key, search APIs, and manage formula cache."/>
+        <bt:String id="TaskpaneButton.Tooltip" DefaultValue="Search and call APIs, fill many rows, read webpages, and set up your API key."/>
       </bt:LongStrings>
     </Resources>
   </VersionOverrides>

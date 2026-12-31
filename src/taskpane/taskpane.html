@@ -5,254 +5,198 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ApiClay for Excel</title>
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
-  <script src="../functions/functions.js"></script>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 14px;
-      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-      font-size: 13px;
-      color: #1f2937;
-      background: #f8fafc;
-      line-height: 1.45;
-    }
-    .topbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 12px;
-    }
-    .topbar h1 { margin: 0; font-size: 16px; color: #0f172a; }
-    .pill {
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 600;
-    }
-    .pill-ok { background: #dcfce7; color: #166534; }
-    .pill-warn { background: #fef3c7; color: #92400e; }
-    .card {
-      background: #ffffff;
-      border: 1px solid #e2e8f0;
-      border-radius: 8px;
-      padding: 12px;
-      margin-bottom: 12px;
-    }
-    .card h2 { margin: 0 0 8px 0; font-size: 13px; color: #0f172a; }
-    label { display: block; font-size: 12px; font-weight: 600; margin: 8px 0 4px 0; color: #334155; }
-    input, select, textarea {
-      width: 100%;
-      padding: 7px 8px;
-      border: 1px solid #cbd5e1;
-      border-radius: 6px;
-      font-size: 12px;
-      font-family: inherit;
-    }
-    textarea { min-height: 58px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-    .row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-    button.primary {
-      flex: 1;
-      background: #0f6cbd;
-      color: #ffffff;
-      border: none;
-      border-radius: 6px;
-      padding: 7px 10px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button.secondary {
-      background: #f1f5f9;
-      color: #0f172a;
-      border: 1px solid #cbd5e1;
-      border-radius: 6px;
-      padding: 6px 8px;
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .status {
-      margin-top: 8px;
-      padding: 8px;
-      border-radius: 6px;
-      font-size: 12px;
-      display: none;
-      word-break: break-word;
-    }
-    .status.ok { display: block; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
-    .status.err { display: block; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
-    .muted { font-size: 11px; color: #64748b; margin-top: 4px; }
-    .result-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
-    .result-item {
-      border: 1px solid #e2e8f0;
-      border-radius: 6px;
-      padding: 8px;
-      background: #f8fafc;
-    }
-    .result-title { font-weight: 600; font-size: 12px; color: #0f172a; }
-    .result-meta { font-size: 11px; color: #475569; margin: 2px 0 6px 0; }
-    code { background: #f1f5f9; padding: 1px 4px; border-radius: 4px; font-size: 11px; }
-    a { color: #0f6cbd; }
-  </style>
+  <!-- Browsers keep these files for a day. Raise the number of a file when you change it. -->
+  <script src="../functions/functions.js?v=3"></script>
+  <link rel="stylesheet" href="style.css?v=1">
 </head>
-<body>
-  <div class="topbar">
+<body class="no-key">
+  <header class="topbar">
     <h1>ApiClay for Excel</h1>
     <span id="status-pill" class="pill pill-warn">Loading...</span>
+    <div id="balance-info" aria-live="polite"></div>
+  </header>
+  <div id="waiting-jobs" class="status ok notice" hidden></div>
+
+  <div class="tabs" role="tablist" aria-label="ApiClay">
+    <button type="button" role="tab" id="tab-btn-call" class="tab-btn" data-tab="call" aria-controls="tab-call">Call an API</button>
+    <button type="button" role="tab" id="tab-btn-bulk" class="tab-btn" data-tab="bulk" aria-controls="tab-bulk">Bulk</button>
+    <button type="button" role="tab" id="tab-btn-pages" class="tab-btn" data-tab="pages" aria-controls="tab-pages">Read websites</button>
+    <button type="button" role="tab" id="tab-btn-monitors" class="tab-btn" data-tab="monitors" aria-controls="tab-monitors">Monitors</button>
+    <button type="button" role="tab" id="tab-btn-apps" class="tab-btn" data-tab="apps" aria-controls="tab-apps">Apps</button>
+    <button type="button" role="tab" id="tab-btn-setup" class="tab-btn" data-tab="setup" aria-controls="tab-setup">Setup</button>
   </div>
 
-  <div class="card">
-    <h2>API Key &amp; Live Balance</h2>
-    <div class="muted">Get a buyer API key at <a href="https://apiclay.com/dashboard/keys" target="_blank" rel="noopener noreferrer">apiclay.com/dashboard/keys</a>. Stored locally in OfficeRuntime storage.</div>
-    <div id="masked-key" class="muted"></div>
-    <div id="balance-info" class="muted"></div>
-    <div id="pricing-info" class="muted"></div>
-    <label for="api-key">ApiClay API Key</label>
-    <input id="api-key" type="password" placeholder="apiclay_YOUR_API_KEY" autocomplete="off">
-    <div class="row">
-      <button id="save-key" type="button" class="primary">Save Key</button>
-      <button id="clear-key" type="button" class="secondary">Clear</button>
-    </div>
-    <div id="key-msg" class="status" role="status"></div>
-  </div>
+  <section id="tab-call" role="tabpanel" aria-labelledby="tab-btn-call" class="panel">
+    <div id="call-tools"></div>
+    <details class="card fold">
+      <summary>Discover Marketplace APIs</summary>
+      <div class="muted">Search public and private APIs. Free.</div>
+      <label for="search-query">Keyword</label>
+      <input id="search-query" type="text" placeholder="weather, finance, recipes...">
+      <div class="row">
+        <button id="search-btn" type="button" class="primary">Search ApiClay</button>
+      </div>
+      <div id="search-msg" class="status" role="status"></div>
+      <div id="search-results" class="result-list"></div>
+      <p><a href="https://apiclay.com/discover" target="_blank" rel="noopener noreferrer">See all APIs on ApiClay</a></p>
+    </details>
+    <details class="card fold">
+      <summary>Formula Quick Reference</summary>
+      <ul class="formulas">
+        <li><code>=APICLAY.CALL("vendor/route", "{""q"":""coffee""}", "data.title")</code></li>
+        <li><code>=APICLAY.EXTRACT(A2, "markdown", "auto")</code></li>
+        <li><code>=APICLAY.SEARCH("weather", 10)</code></li>
+        <li><code>=APICLAY.DESCRIBE("vendor")</code></li>
+        <li><code>=APICLAY.BALANCE()</code></li>
+        <li><code>=APICLAY.CLIENTAPPS()</code></li>
+      </ul>
+      <div class="muted">Want to monetize this workbook? Upload Excel/CSV files at <a href="https://apiclay.com/dashboard/company/add" target="_blank" rel="noopener noreferrer">ApiClay Publisher Studio</a>.</div>
+    </details>
+  </section>
 
-  <div class="card">
-    <h2>Bulk Enrichment (Websets)</h2>
-    <div class="muted">Select a column of inputs in Excel, submit a background Webset job, and write outputs to the next column. Uses credits.</div>
-    <label for="webset-mode">Action</label>
-    <select id="webset-mode">
-      <option value="route">Call an API route</option>
-      <option value="extract">Extract webpages</option>
-    </select>
-    <div id="webset-route-fields">
-      <label for="webset-route">Route (vendor/path)</label>
-      <input id="webset-route" type="text" placeholder="vendor/search">
-      <label for="webset-param">Query parameter name</label>
-      <input id="webset-param" type="text" value="q">
-      <label for="webset-field">Field path (optional)</label>
-      <input id="webset-field" type="text" placeholder="data.title">
-    </div>
-    <div id="webset-extract-fields" style="display:none;">
-      <label for="webset-format">Output format</label>
-      <select id="webset-format">
-        <option value="markdown">Markdown</option>
-        <option value="text">Plain text</option>
-        <option value="json">Structured JSON</option>
-        <option value="semantic_tree">Semantic tree</option>
-        <option value="links">Links</option>
-        <option value="xhr_json">XHR JSON</option>
+  <section id="tab-bulk" role="tabpanel" aria-labelledby="tab-btn-bulk" class="panel">
+    <div id="jobs-card" class="card"></div>
+    <details class="card fold">
+      <summary>Bulk Enrichment (Websets)</summary>
+      <div class="muted">Select a column of inputs in Excel, submit a background Webset job, and write outputs to the next column. Uses credits. For several inputs, use "Fill many rows" in Call an API.</div>
+      <label for="webset-mode">Action</label>
+      <select id="webset-mode">
+        <option value="route">Call an API route</option>
+        <option value="extract">Extract webpages</option>
       </select>
-      <label for="webset-render">Render mode</label>
-      <select id="webset-render">
-        <option value="auto">Auto (fast HTTP, browser fallback)</option>
-        <option value="static">Static (fast HTTP only)</option>
-        <option value="js">JavaScript browser rendering</option>
+      <div id="webset-route-fields">
+        <label for="webset-route">Route (vendor/path)</label>
+        <input id="webset-route" type="text" placeholder="Type to search, or vendor/search">
+        <label for="webset-param">Query parameter name</label>
+        <input id="webset-param" type="text" value="q">
+        <label for="webset-field">Field path (optional)</label>
+        <input id="webset-field" type="text" placeholder="data.title">
+      </div>
+      <div id="webset-extract-fields" hidden>
+        <label for="webset-format">Output format</label>
+        <select id="webset-format">
+          <option value="markdown">Markdown</option>
+          <option value="text">Plain text</option>
+          <option value="json">Structured JSON</option>
+          <option value="semantic_tree">Semantic tree</option>
+          <option value="links">Links</option>
+          <option value="xhr_json">XHR JSON</option>
+        </select>
+        <label for="webset-render">Render mode</label>
+        <select id="webset-render">
+          <option value="auto">Auto (fast HTTP, browser fallback)</option>
+          <option value="static">Static (fast HTTP only)</option>
+          <option value="js">JavaScript browser rendering</option>
+        </select>
+      </div>
+      <label for="webset-cap">Max cost cap (credits, optional)</label>
+      <input id="webset-cap" type="number" step="0.01" min="0" placeholder="1.00">
+      <div class="row">
+        <button id="run-webset-btn" type="button" class="primary">Enrich Selection via Webset</button>
+      </div>
+      <label for="webset-id-input">Webset ID (for status check, writeback, export, or cleanup)</label>
+      <input id="webset-id-input" type="text" placeholder="Populated after running a Webset or paste an ID">
+      <div id="webset-controls" class="row" hidden>
+        <button id="check-webset-btn" type="button" class="secondary">Check Status / Write Completed Rows</button>
+        <button id="pause-webset-btn" type="button" class="secondary">Pause</button>
+        <button id="resume-webset-btn" type="button" class="secondary">Resume</button>
+        <button id="cancel-webset-btn" type="button" class="secondary danger">Cancel</button>
+        <button id="export-webset-btn" type="button" class="secondary">Export CSV</button>
+        <button id="export-webset-jsonl-btn" type="button" class="secondary">Export JSONL</button>
+        <button id="delete-webset-btn" type="button" class="secondary danger">Delete Webset</button>
+      </div>
+      <div id="webset-msg" class="status" role="status"></div>
+    </details>
+  </section>
+
+  <section id="tab-pages" role="tabpanel" aria-labelledby="tab-btn-pages" class="panel"></section>
+
+  <section id="tab-monitors" role="tabpanel" aria-labelledby="tab-btn-monitors" class="panel">
+    <div class="card">
+      <h2>Scheduled Monitors</h2>
+      <div class="muted">List, pause/resume, or run your monitors. Running a monitor uses credits.</div>
+      <div class="row">
+        <button id="load-monitors-btn" type="button" class="primary">Load Monitors</button>
+      </div>
+      <div id="monitors-msg" class="status" role="status"></div>
+      <div id="monitors-list" class="result-list"></div>
+    </div>
+    <div id="new-monitor"></div>
+  </section>
+
+  <section id="tab-apps" role="tabpanel" aria-labelledby="tab-btn-apps" class="panel">
+    <div class="card">
+      <h2>Client Apps</h2>
+      <div class="muted">List, pause, or resume your public <code>app_...</code> Client Apps. Free.</div>
+      <div class="row">
+        <button id="load-apps-btn" type="button" class="primary">Load Client Apps</button>
+        <button id="insert-apps-btn" type="button" class="secondary">Insert =CLIENTAPPS()</button>
+      </div>
+      <div id="apps-msg" class="status" role="status"></div>
+      <div id="apps-list" class="result-list"></div>
+    </div>
+    <div id="new-app"></div>
+  </section>
+
+  <section id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup" class="panel">
+    <div class="card">
+      <h2>API Key</h2>
+      <div class="muted">Get a buyer API key at <a href="https://apiclay.com/dashboard/keys" target="_blank" rel="noopener noreferrer">apiclay.com/dashboard/keys</a>. Stored locally in OfficeRuntime storage.</div>
+      <div id="masked-key" class="muted"></div>
+      <div id="key-refused" class="status err" hidden>ApiClay does not accept this key. Save a new one below.</div>
+      <div id="pricing-info" class="muted"></div>
+      <label for="api-key">ApiClay API Key</label>
+      <input id="api-key" type="password" placeholder="apiclay_YOUR_API_KEY" autocomplete="off">
+      <div class="row">
+        <button id="save-key" type="button" class="primary">Save Key</button>
+        <button id="clear-key" type="button" class="secondary">Clear</button>
+      </div>
+      <div id="key-msg" class="status" role="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>Webpage Extraction Proxy &amp; Cache</h2>
+      <div class="muted">Used by <code>=APICLAY.EXTRACT</code> and webpage extraction jobs.</div>
+      <label for="proxy-mode">Proxy source</label>
+      <select id="proxy-mode">
+        <option value="apiclay">ApiClay managed proxy (recommended)</option>
+        <option value="own">Use my own proxy</option>
       </select>
+      <div id="proxy-apiclay-fields">
+        <label for="proxy-pool">Proxy pool</label>
+        <select id="proxy-pool">
+          <option value="residential">Residential</option>
+          <option value="datacenter">Datacenter</option>
+          <option value="mobile">Mobile</option>
+        </select>
+        <label for="proxy-country">Country code (optional)</label>
+        <input id="proxy-country" type="text" value="US" placeholder="US">
+        <label for="proxy-cap">Max bytes per request</label>
+        <input id="proxy-cap" type="number" value="2000000" min="100000" step="100000">
+      </div>
+      <div id="proxy-own-fields" hidden>
+        <label for="proxy-host">Proxy host and port</label>
+        <input id="proxy-host" type="text" placeholder="proxy.example.com:8080" autocomplete="off">
+        <label for="proxy-user">Proxy username (required for own-proxy bulk Webset Extract)</label>
+        <input id="proxy-user" type="text" placeholder="username" autocomplete="off">
+        <label for="proxy-pass">Proxy password (required for own-proxy bulk Webset Extract)</label>
+        <input id="proxy-pass" type="password" placeholder="Leave blank to keep saved password" autocomplete="off">
+        <label class="check"><input id="proxy-clear-pass" type="checkbox"> Clear saved password</label>
+        <div id="proxy-pass-hint" class="muted">Stored locally in Office storage and never shown back.</div>
+      </div>
+      <div class="row">
+        <button id="save-proxy" type="button" class="primary">Save Proxy</button>
+        <button id="clear-cache" type="button" class="secondary">Clear Cache</button>
+      </div>
+      <div id="cache-info" class="muted"></div>
+      <div id="proxy-msg" class="status" role="status"></div>
     </div>
-    <label for="webset-cap">Max cost cap (credits, optional)</label>
-    <input id="webset-cap" type="number" step="0.01" min="0" placeholder="1.00">
-    <div class="row">
-      <button id="run-webset-btn" type="button" class="primary">Enrich Selection via Webset</button>
-    </div>
-    <label for="webset-id-input">Webset ID (for status check, writeback, export, or cleanup)</label>
-    <input id="webset-id-input" type="text" placeholder="Populated after running a Webset or paste an ID">
-    <div id="webset-controls" class="row" style="display:none;flex-wrap:wrap;">
-      <button id="check-webset-btn" type="button" class="secondary">Check Status / Write Completed Rows</button>
-      <button id="pause-webset-btn" type="button" class="secondary">Pause</button>
-      <button id="resume-webset-btn" type="button" class="secondary">Resume</button>
-      <button id="cancel-webset-btn" type="button" class="secondary">Cancel</button>
-      <button id="export-webset-btn" type="button" class="secondary">Export CSV</button>
-      <button id="export-webset-jsonl-btn" type="button" class="secondary">Export JSONL</button>
-      <button id="delete-webset-btn" type="button" class="secondary">Delete Webset</button>
-    </div>
-    <div id="webset-msg" class="status" role="status"></div>
-  </div>
+  </section>
 
-  <div class="card">
-    <h2>Webpage Extraction Proxy &amp; Cache</h2>
-    <div class="muted">Used by <code>=APICLAY.EXTRACT</code> and webpage extraction jobs.</div>
-    <label for="proxy-mode">Proxy source</label>
-    <select id="proxy-mode">
-      <option value="apiclay">ApiClay managed proxy (recommended)</option>
-      <option value="own">Use my own proxy</option>
-    </select>
-    <div id="proxy-apiclay-fields">
-      <label for="proxy-pool">Proxy pool</label>
-      <select id="proxy-pool">
-        <option value="residential">Residential</option>
-        <option value="datacenter">Datacenter</option>
-        <option value="mobile">Mobile</option>
-      </select>
-      <label for="proxy-country">Country code (optional)</label>
-      <input id="proxy-country" type="text" value="US" placeholder="US">
-      <label for="proxy-cap">Max bytes per request</label>
-      <input id="proxy-cap" type="number" value="2000000" min="100000" step="100000">
-    </div>
-    <div id="proxy-own-fields" style="display:none;">
-      <label for="proxy-host">Proxy host and port</label>
-      <input id="proxy-host" type="text" placeholder="proxy.example.com:8080" autocomplete="off">
-      <label for="proxy-user">Proxy username (required for own-proxy bulk Webset Extract)</label>
-      <input id="proxy-user" type="text" placeholder="username" autocomplete="off">
-      <label for="proxy-pass">Proxy password (required for own-proxy bulk Webset Extract)</label>
-      <input id="proxy-pass" type="password" placeholder="Leave blank to keep saved password" autocomplete="off">
-      <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-weight:400;">
-        <input id="proxy-clear-pass" type="checkbox" style="width:auto;margin:0;"> Clear saved password
-      </label>
-      <div id="proxy-pass-hint" class="muted">Stored locally in Office storage and never shown back.</div>
-    </div>
-    <div class="row">
-      <button id="save-proxy" type="button" class="primary">Save Proxy</button>
-      <button id="clear-cache" type="button" class="secondary">Clear Cache</button>
-    </div>
-    <div id="cache-info" class="muted"></div>
-    <div id="proxy-msg" class="status" role="status"></div>
-  </div>
-
-  <div class="card">
-    <h2>Discover Marketplace APIs</h2>
-    <div class="muted">Search public and private APIs. Free.</div>
-    <label for="search-query">Keyword</label>
-    <input id="search-query" type="text" placeholder="weather, finance, recipes...">
-    <div class="row">
-      <button id="search-btn" type="button" class="primary">Search ApiClay</button>
-    </div>
-    <div id="search-msg" class="status" role="status"></div>
-    <div id="search-results" class="result-list"></div>
-  </div>
-
-  <div class="card">
-    <h2>Scheduled Monitors</h2>
-    <div class="muted">List, pause/resume, or run your monitors. Running a monitor uses credits.</div>
-    <div class="row">
-      <button id="load-monitors-btn" type="button" class="primary">Load Monitors</button>
-    </div>
-    <div id="monitors-msg" class="status" role="status"></div>
-    <div id="monitors-list" class="result-list"></div>
-  </div>
-
-  <div class="card">
-    <h2>Client Apps</h2>
-    <div class="muted">List, pause, or resume your public <code>app_...</code> Client Apps. Free.</div>
-    <div class="row">
-      <button id="load-apps-btn" type="button" class="primary">Load Client Apps</button>
-      <button id="insert-apps-btn" type="button" class="secondary">Insert =CLIENTAPPS()</button>
-    </div>
-    <div id="apps-msg" class="status" role="status"></div>
-    <div id="apps-list" class="result-list"></div>
-  </div>
-
-  <div class="card">
-    <h2>Formula Quick Reference</h2>
-    <div class="muted"><code>=APICLAY.CALL("vendor/route", "{""q"":""coffee""}", "data.title")</code></div>
-    <div class="muted" style="margin-top:6px;"><code>=APICLAY.EXTRACT(A2, "markdown", "auto")</code></div>
-    <div class="muted" style="margin-top:6px;"><code>=APICLAY.SEARCH("weather", 10)</code></div>
-    <div class="muted" style="margin-top:6px;"><code>=APICLAY.DESCRIBE("vendor")</code></div>
-    <div class="muted" style="margin-top:6px;"><code>=APICLAY.BALANCE()</code></div>
-    <div class="muted" style="margin-top:6px;"><code>=APICLAY.CLIENTAPPS()</code></div>
-    <div class="muted" style="margin-top:8px;">Want to monetize this workbook? Upload Excel/CSV files at <a href="https://apiclay.com/dashboard/company/add" target="_blank" rel="noopener noreferrer">ApiClay Publisher Studio</a>.</div>
-  </div>
-
-  <script src="taskpane.js"></script>
+  <script src="product.js?v=1"></script>
+  <script src="cells.js?v=1"></script>
+  <script src="api-picker.js?v=1"></script>
+  <script src="tools.js?v=2"></script>
+  <script src="taskpane.js?v=3"></script>
 </body>
 </html>

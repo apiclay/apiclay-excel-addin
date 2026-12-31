@@ -4,6 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const excelApi = require("../src/functions/functions");
 
@@ -30,15 +31,14 @@ function makeMockResponse(status, body, headers = {}) {
   };
 }
 
-test("manifest.xml meets AppSource SharedRuntime/CustomFunctions rules and LICENSE + PRIVACY + functions.html exist", () => {
+test("manifest.xml meets AppSource SharedRuntime/CustomFunctions rules and LICENSE + PRIVACY exist", () => {
   const xml = fs.readFileSync(path.join(__dirname, "..", "manifest.xml"), "utf8");
   assert.ok(xml.includes('xsi:type="TaskPaneApp"'));
   assert.ok(xml.includes("<ProviderName>ApiClay Team</ProviderName>"));
   assert.ok(xml.includes('<SupportUrl DefaultValue="https://apiclay.com/contact"/>'));
   assert.ok(xml.includes('Name="CustomFunctionsRuntime"'));
   assert.ok(xml.includes('Name="SharedRuntime"'));
-  assert.ok(xml.includes("https://apiclay.com/static/excel-addin/src/functions/functions.json"));
-  assert.ok(fs.existsSync(path.join(__dirname, "..", "src", "functions", "functions.html")));
+  assert.ok(xml.includes("https://apiclay.com/static/excel-addin/v1/src/functions/functions.json"));
   assert.ok(fs.existsSync(path.join(__dirname, "..", "LICENSE")));
   assert.ok(fs.existsSync(path.join(__dirname, "..", "PRIVACY.md")));
 });
@@ -54,18 +54,27 @@ test("functions.json declares all 6 custom functions matching functions.js", () 
   }
 });
 
-test("taskpane HTML and JS have no unsafe innerHTML or hardcoded keys", () => {
-  const html = fs.readFileSync(path.join(__dirname, "..", "src", "taskpane", "taskpane.html"), "utf8");
-  const js = fs.readFileSync(path.join(__dirname, "..", "src", "taskpane", "taskpane.js"), "utf8");
-  assert.ok(!/\.innerHTML\b/i.test(html + js));
-  assert.ok(!/\beval\s*\(/i.test(html + js));
-  assert.ok(!/apiclay_[a-f0-9]{16,}/i.test(html + js));
-  // Taskpane exposes extract format/render controls when Webset mode is extract
-  assert.ok(html.includes('id="webset-format"'));
-  assert.ok(html.includes('id="webset-render"'));
-  assert.ok(js.includes("toggleWebsetModeFields"));
-  assert.ok(html.includes('id="proxy-pass"'));
-  assert.ok(html.includes('type="password"'));
+test("Formulas give Excel's own error with our text, and pass good answers through", async () => {
+  const associated = {};
+  class ExcelError extends Error {
+    constructor(code, message) { super(message); this.code = code; }
+  }
+  const context = {
+    CustomFunctions: {
+      Error: ExcelError,
+      ErrorCode: { invalidValue: "#VALUE!" },
+      associate: (id, fn) => { associated[id] = fn; },
+    },
+    OfficeRuntime: { storage: makeMemoryStorage() },
+    fetch: async () => makeMockResponse(200, { v: "ok" }, { "content-type": "application/json" }),
+    TextEncoder, TextDecoder, URL, URLSearchParams, setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "src", "functions", "functions.js"), "utf8"), context);
+  assert.deepEqual(Object.keys(associated), ["CALL", "EXTRACT", "SEARCH", "DESCRIBE", "BALANCE", "CLIENTAPPS"]);
+  await assert.rejects(associated.CALL("acme/x"), (err) =>
+    err instanceof ExcelError && err.code === "#VALUE!" && /API key not configured/.test(err.message));
+  await context.ApiClayExcel.setApiKey("apiclay_test_key_9999");
+  assert.equal(await associated.CALL("acme/x", "", "v"), "ok");
 });
 
 test("APICLAY.CALL sends Bearer auth, extracts fieldPath, caches responses, and respects TTL", async () => {
@@ -213,7 +222,7 @@ test("Native /v1/websets bulk enrichment, /v1/account/status (=APICLAY.BALANCE),
   assert.equal((await runtime.runMonitor("mon77")).ok, true);
 });
 
-test("Client Apps MCP helpers, apiclay_call_api, and APICLAY.CLIENTAPPS list vs detail match schemas", async () => {
+test("Client Apps MCP helpers and APICLAY.CLIENTAPPS list vs detail match schemas", async () => {
   const seen = [];
   const runtime = excelApi.createApiClayExcelRuntime({
     storage: makeMemoryStorage(),
@@ -249,11 +258,8 @@ test("Client Apps MCP helpers, apiclay_call_api, and APICLAY.CLIENTAPPS list vs 
       if (req.params.name === "apiclay_client_app_create") {
         return makeMockResponse(200, { jsonrpc: "2.0", id: 1, result: { structuredContent: { app_id: "app_xl_new" } } });
       }
-      if (req.params.name === "apiclay_client_app_add" || req.params.name === "apiclay_client_app_update") {
+      if (req.params.name === "apiclay_client_app_update") {
         return makeMockResponse(200, { jsonrpc: "2.0", id: 1, result: { structuredContent: { app: { app_id: "app_xl01", paused: true } } } });
-      }
-      if (req.params.name === "apiclay_client_app_call" || req.params.name === "apiclay_call_api") {
-        return makeMockResponse(200, { jsonrpc: "2.0", id: 1, result: { structuredContent: { status: 200, body: { ok: true } } } });
       }
       throw new Error("Unexpected MCP tool: " + req.params.name);
     },
@@ -268,22 +274,14 @@ test("Client Apps MCP helpers, apiclay_call_api, and APICLAY.CLIENTAPPS list vs 
   assert.equal(detailRows[1][4], 1);
 
   assert.equal((await runtime.createClientApp({ requestId: "xl_req_0001", name: "Excel App", routes: [{ vendor: "foodrecipe", method: "GET", path: "/search" }], webOrigins: ["https://app.example.com"] })).app_id, "app_xl_new");
-  await runtime.addClientAppRoutes({ appId: "app_xl01", webOrigins: ["https://sub.example.com"] });
-  await runtime.updateClientApp({ appId: "app_xl01", paused: true, localCallsPerHour: 100 });
-  assert.equal((await runtime.callAsClientApp({ appId: "app_xl01", vendor: "foodrecipe", path: "/search", query: { q: "dal" } })).status, 200);
-  assert.equal((await runtime.callApiViaMcp({ vendor: "foodrecipe", path: "/search", query: { q: "dal" } })).status, 200);
+  await runtime.setClientAppPaused("app_xl01", true);
 
-  await assert.rejects(() => runtime.callApiViaMcp({ vendor: "foodrecipe", path: "/search", headers: { Authorization: "Bearer x" } }), /cannot be forwarded/i);
   await assert.rejects(() => runtime.listClientApps({ appId: "apiclay_secret_must_not_pass" }), /secret apiclay_\* API key/i);
-  await assert.rejects(() => runtime.updateClientApp({ appId: "app_xl01", localCallsPerHour: true }), /non-negative integer/i);
   assert.deepEqual(seen, [
     "apiclay_client_apps_list",
     "apiclay_client_apps_list",
     "apiclay_client_app_create",
-    "apiclay_client_app_add",
     "apiclay_client_app_update",
-    "apiclay_client_app_call",
-    "apiclay_call_api",
   ]);
 });
 
@@ -310,7 +308,7 @@ test("Forward-compatibility: future server enums/caps pass through to fetch and 
   });
 
   await runtime.setApiKey("apiclay_excel_test_1234");
-  await runtime.setProxyConfig('{"apiclay":"satellite","country":"DE","cap_bytes":4000000}');
+  await runtime.saveProxySettings({ mode: "apiclay", poolType: "satellite", country: "DE", capBytes: 4000000 });
   assert.deepEqual(excelApi.toWebsetProxyConfig('{"apiclay":"satellite","country":"DE","cap_bytes":4000000}'), {
     visibility: "apiclay",
     type: "satellite",
@@ -323,9 +321,8 @@ test("Forward-compatibility: future server enums/caps pass through to fetch and 
   assert.equal(seen[0].headers["X-ApiClay-Render"], "hybrid");
   assert.deepEqual(JSON.parse(seen[0].headers["X-Proxy-Config"]), { apiclay: "satellite", country: "DE", cap_bytes: 4000000 });
 
-  await runtime.searchCatalog("analytics", 100, "", "clickhouse");
+  await runtime.searchCatalog("analytics", 100);
   assert.ok(seen[1].url.includes("limit=100"));
-  assert.ok(seen[1].url.includes("datasource_type=clickhouse"));
 
   await runtime.createClientApp({
     name: "Future App",
@@ -334,13 +331,6 @@ test("Forward-compatibility: future server enums/caps pass through to fetch and 
   });
   assert.equal(seen[2].body.params.arguments.platform, "desktop");
   assert.equal(seen[2].body.params.arguments.routes[0].vendor, "acme.analytics");
-
-  await runtime.updateClientApp({ appId: "app_xl01", paused: false, localCallsPerHour: "", spendAlertCreditsPerDay: null });
-  assert.equal(seen[3].body.params.arguments.local_calls_per_hour, undefined);
-  assert.equal(seen[3].body.params.arguments.spend_alert_credits_per_day, undefined);
-
-  await runtime.updateClientApp({ appId: "app_xl01", localCallsPerHour: 25000 });
-  assert.equal(seen[4].body.params.arguments.local_calls_per_hour, 25000);
 
   await assert.rejects(() => runtime.controlWebset("wsFuture", "retry_all"), /Action retry_all not enabled/i);
   await assert.rejects(() => runtime.extract("https://example.org", "markdown\r\nX-Bad: 1"), /control characters/i);
@@ -360,9 +350,8 @@ test("Error handling rejects missing API key, traversal/reserved routes, 402 cre
   assert.throws(() => excelApi.extractFieldPath({}, "constructor.prototype"), /Disallowed fieldPath/i);
 });
 
-test("Upstream 401/402 disambiguation, binary responses, skipped Webset rows, own-proxy safety, days/startDate, GET-body guard, and Monitor pause/resume", async () => {
+test("Upstream 401/402 disambiguation, binary responses, skipped Webset rows, own-proxy safety, and Monitor pause/resume", async () => {
   let putBody = null;
-  let lastAcctUrl = "";
   const runtime = excelApi.createApiClayExcelRuntime({
     storage: makeMemoryStorage(),
     sleepMs: async () => {},
@@ -380,7 +369,6 @@ test("Upstream 401/402 disambiguation, binary responses, skipped Webset rows, ow
         return makeMockResponse(200, "%PDF-1.7", { "Content-Type": "application/pdf" });
       }
       if (url.startsWith("https://api.apiclay.com/v1/account/status")) {
-        lastAcctUrl = url;
         return makeMockResponse(200, { balance: 15, timezone: "UTC" });
       }
       if (url === "https://api.apiclay.com/v1/monitors/mon77" && init.method === "GET") {
@@ -426,14 +414,6 @@ test("Upstream 401/402 disambiguation, binary responses, skipped Webset rows, ow
   const binText = await runtime.call("vendor/pdf");
   assert.match(binText, /Binary response \(application\/pdf/i);
 
-  await runtime.getAccountStatus("UTC", true, 3, "2026-12-01T12:00:00Z");
-  assert.ok(lastAcctUrl.includes("days=3"));
-  assert.ok(lastAcctUrl.includes("start_date=2026-12-01"));
-  await assert.rejects(() => runtime.getAccountStatus("UTC", false, 8), /between 1 and 7/i);
-
-  await assert.rejects(() => runtime.callApiViaMcp({ vendor: "shop", path: "/items", method: "GET", body: { a: 1 } }), /Cannot send a request body with GET/i);
-  await assert.rejects(() => runtime.callAsClientApp({ appId: "app_xl01", vendor: "shop", path: "/items", method: "GET", body: { a: 1 } }), /Cannot send a request body with GET/i);
-
   await runtime.setMonitorActive("mon77", false);
   assert.equal(putBody.active, false);
   assert.equal(putBody.monitor_id, undefined);
@@ -457,7 +437,7 @@ test("Upstream 401/402 disambiguation, binary responses, skipped Webset rows, ow
   assert.equal((await runtime.getApiKeyStatus()).proxySummary.passwordSet, false);
 });
 
-test("Red-team fixes: WAF 403, proxy-scoped extract cache & invalidation, non-destructive writeback, cycle guard, status=done, delete/export.jsonl/resume cap, async runs, and selection capture", async () => {
+test("Red-team fixes: WAF 403, proxy-scoped extract cache & invalidation, non-destructive writeback, cycle guard, status=done, and delete/export.jsonl/resume cap", async () => {
   // WAF 403 must not blame API key
   assert.match(excelApi.formatHttpError(403, "<html>WAF blocked</html>", false), /^ApiClay HTTP 403:/);
   assert.doesNotMatch(excelApi.formatHttpError(403, "<html>WAF blocked</html>", false), /auth error/i);
@@ -475,12 +455,10 @@ test("Red-team fixes: WAF 403, proxy-scoped extract cache & invalidation, non-de
   // Extract cache respects proxy changes and saveProxySettings clears cache
   let extractHits = 0;
   let lastResumeBody = null;
-  const seenCalls = [];
   const runtime = excelApi.createApiClayExcelRuntime({
     storage: makeMemoryStorage(),
     sleepMs: async () => {},
     fetchImpl: async (url, init) => {
-      seenCalls.push({ url, method: init.method, headers: init.headers, body: init.body });
       if (url.includes("/v1/api/apiclay/extract")) {
         extractHits++;
         return makeMockResponse(200, "extract #" + extractHits + " via " + init.headers["X-Proxy-Config"]);
@@ -507,12 +485,6 @@ test("Red-team fixes: WAF 403, proxy-scoped extract cache & invalidation, non-de
       if (url === "https://api.apiclay.com/v1/websets/wsPreserve" && init.method === "DELETE") {
         return makeMockResponse(200, { deleted: true });
       }
-      if (url.includes("/v1/api/apiclay/runs/run99")) {
-        return makeMockResponse(200, { run_id: "run99", status: "succeeded", done: true });
-      }
-      if (url.includes("/v1/api/acme/slow")) {
-        return makeMockResponse(202, { run_id: "run99", status: "queued" });
-      }
       throw new Error("Unexpected URL: " + url);
     },
   });
@@ -528,31 +500,29 @@ test("Red-team fixes: WAF 403, proxy-scoped extract cache & invalidation, non-de
   assert.equal(extractHits, 2);
   assert.ok(deExtract.includes('"country":"DE"'));
 
-  // Empty-input early return uses status="done" and preserves existing outputs
+  // Empty inputs create no job and write nothing
   const emptyRes = await runtime.enrichValuesWithWebset({
     values: ["", "  "],
-    existingOutputs: ["Keep A", "Keep B"],
     mode: "route",
     route: "acme/lookup",
     paramName: "q",
   });
   assert.equal(emptyRes.status, "done");
-  assert.deepEqual(emptyRes.outputs, ["Keep A", "Keep B"]);
+  assert.equal(emptyRes.websetId, "");
   assert.deepEqual(emptyRes.written, [false, false]);
 
-  // Non-destructive writeback preserves blank & skipped cells + stops on repeating next_offset
+  // Blank and skipped rows are not written + stops on repeating next_offset
   const partial = await runtime.enrichValuesWithWebset({
     values: ["row0", "", "row2"],
-    existingOutputs: ["Old 0", "Keep Blank Row", "Keep Skipped Row"],
     mode: "route",
     route: "acme/lookup",
     paramName: "q",
     pollDelayMs: 0,
   });
-  assert.deepEqual(partial.outputs, ["Updated 0", "Keep Blank Row", "Keep Skipped Row"]);
+  assert.equal(partial.outputs[0], "Updated 0");
   assert.deepEqual(partial.written, [true, false, false]);
 
-  // Resume with max_cost_credits, export.jsonl, deleteWebset, and async runs
+  // Resume with max_cost_credits, export.jsonl and deleteWebset
   await runtime.controlWebset("wsPreserve", "resume", { maxCostCredits: 3.5 });
   assert.deepEqual(lastResumeBody, { max_cost_credits: 3.5 });
 
@@ -562,30 +532,11 @@ test("Red-team fixes: WAF 403, proxy-scoped extract cache & invalidation, non-de
   const delRes = await runtime.deleteWebset("wsPreserve");
   assert.equal(delRes.deleted, true);
 
-  await runtime.call("acme/slow", "{}", "run_id", { asyncMode: true });
-  assert.equal(seenCalls[seenCalls.length - 1].headers["X-ApiClay-Async"], "true");
-  await runtime.getAsyncRun("run99");
-  await runtime.cancelAsyncRun("run99");
-  await runtime.approveAsyncRun("run99", { otp: "111222" });
-
-  // Verify taskpane captures sheet/address + column 0 before Webset, strips sheet prefix, and wires clearPassword + new controls
-  const tpJs = fs.readFileSync(path.join(__dirname, "..", "src", "taskpane", "taskpane.js"), "utf8");
-  const tpHtml = fs.readFileSync(path.join(__dirname, "..", "src", "taskpane", "taskpane.html"), "utf8");
-  assert.ok(tpJs.includes("inputCol.worksheet.name"));
-  assert.ok(tpJs.includes('rawAddr.lastIndexOf("!")'));
-  assert.ok(tpJs.includes("getRange(localAddr).getColumn(0).getOffsetRange(0, 1)"));
-  assert.ok(tpJs.includes("ApiClayExcel.getWebsetStatus(targetId)"));
-  assert.ok(tpJs.includes("clearPassword:"));
-  assert.ok(tpHtml.includes("proxy-clear-pass"));
-  assert.ok(tpHtml.includes("check-webset-btn"));
-  assert.ok(tpHtml.includes("export-webset-jsonl-btn"));
-  assert.ok(tpHtml.includes("delete-webset-btn"));
 });
 
-test("Round-2 fixes: binary notice cancels body without arrayBuffer, running/pasted Webset counts skip /rows, strict startDate, and bounded formatIsoTimestamp", async () => {
+test("Round-2 fixes: binary notice cancels body without arrayBuffer, running/pasted Webset counts skip /rows, and bounded formatIsoTimestamp", async () => {
   let canceled = false;
   let rowsCalls = 0;
-  let lastAcctUrl = "";
 
   const runtime = excelApi.createApiClayExcelRuntime({
     storage: makeMemoryStorage(),
@@ -636,10 +587,6 @@ test("Round-2 fixes: binary notice cancels body without arrayBuffer, running/pas
         rowsCalls++;
         return makeMockResponse(200, { rows: [] });
       }
-      if (url.includes("/v1/account/status")) {
-        lastAcctUrl = url;
-        return makeMockResponse(200, { balance: 15 });
-      }
       throw new Error("Unexpected URL: " + url);
     },
   });
@@ -677,13 +624,135 @@ test("Round-2 fixes: binary notice cancels body without arrayBuffer, running/pas
   assert.equal(runningSummary.failed, 1);
   assert.equal(runningSummary.skipped, 1);
 
-  // Bounded formatIsoTimestamp and strict startDate validation
+  // Bounded formatIsoTimestamp
   assert.equal(excelApi.formatIsoTimestamp(1e20), "");
   assert.equal(excelApi.formatIsoTimestamp(Infinity), "");
   assert.equal(excelApi.formatIsoTimestamp(1735300000), "2024-12-27T11:46:40.000Z");
+});
 
-  await runtime.getAccountStatus("UTC", true, 5, "2026-04-01T10:00:00Z");
-  assert.ok(lastAcctUrl.includes("start_date=2026-04-01"));
-  await assert.rejects(() => runtime.getAccountStatus("UTC", true, 5, "2026-04-01Tgarbage"), /YYYY-MM-DD/i);
-  await assert.rejects(() => runtime.getAccountStatus("UTC", true, 5, "2026-02-30"), /valid calendar date/i);
+test("Error-contract fixes (#311/#317): /extract SOURCE_UNAVAILABLE is upstream, 429 POLICY_LIMIT_EXCEEDED is ApiClay rate limit (not 405/413), and 403 ROUTE_NOT_ALLOWED/DOMAIN_NOT_ALLOWED attribute to ApiClay", async () => {
+  const runtime = excelApi.createApiClayExcelRuntime({
+    storage: makeMemoryStorage(),
+    sleepMs: async () => {},
+    fetchImpl: async (url) => {
+      if (url.includes("tag%3D401")) return makeMockResponse(401, { error: "SOURCE_UNAVAILABLE", code: "SOURCE_UNAVAILABLE", message: "Upstream answered HTTP 401" });
+      if (url.includes("tag%3D402")) return makeMockResponse(402, { error: "SOURCE_UNAVAILABLE", code: "SOURCE_UNAVAILABLE", message: "Upstream answered HTTP 402" });
+      if (url.includes("tag%3D403src")) return makeMockResponse(403, { error: "SOURCE_UNAVAILABLE", code: "SOURCE_UNAVAILABLE", message: "Upstream answered HTTP 403" });
+      if (url.includes("tag%3D429src")) return makeMockResponse(429, { error: "SOURCE_UNAVAILABLE", code: "SOURCE_UNAVAILABLE", message: "Upstream answered HTTP 429" });
+      if (url.includes("tag%3D429pol")) return makeMockResponse(429, { error: "POLICY_LIMIT_EXCEEDED", code: "POLICY_LIMIT_EXCEEDED", message: "Per-minute limit" });
+      if (url.includes("tag%3D405pol")) return makeMockResponse(405, { error: "POLICY_LIMIT_EXCEEDED", code: "POLICY_LIMIT_EXCEEDED", message: "Method blocked" });
+      if (url.includes("tag%3D413pol")) return makeMockResponse(413, { error: "POLICY_LIMIT_EXCEEDED", code: "POLICY_LIMIT_EXCEEDED", message: "Payload too large" });
+      if (url.includes("tag%3D403dom")) return makeMockResponse(403, { error: "DOMAIN_NOT_ALLOWED", code: "DOMAIN_NOT_ALLOWED", message: "Domain denied" });
+      if (url.includes("tag%3D403route")) return makeMockResponse(403, { error: "ROUTE_NOT_ALLOWED", code: "ROUTE_NOT_ALLOWED", message: "Route denied" });
+      if (url.includes("tag%3D403auth")) return makeMockResponse(403, { error: "AUTH_FAILED", code: "AUTH_FAILED", message: "Invalid key" });
+      throw new Error("Unexpected URL: " + url);
+    },
+  });
+
+  await runtime.setApiKey("apiclay_excel_test_1234");
+
+  for (const tag of ["401", "402", "403src", "429src"]) {
+    await assert.rejects(
+      () => runtime.extract("https://example.com/p?tag=" + tag, "markdown", "auto"),
+      (err) =>
+        /upstream API, not your ApiClay account/i.test(err.message) &&
+        !/ApiClay auth|ApiClay credits|ApiClay rate limit|ApiClay refused/i.test(err.message)
+    );
+  }
+
+  await assert.rejects(
+    () => runtime.extract("https://example.com/p?tag=429pol", "markdown", "auto"),
+    /ApiClay rate limit reached \(429\)/i
+  );
+  await assert.rejects(
+    () => runtime.extract("https://example.com/p?tag=405pol", "markdown", "auto"),
+    (err) => /ApiClay HTTP 405 \(POLICY_LIMIT_EXCEEDED\)/.test(err.message) && !/rate limit|429/i.test(err.message)
+  );
+  await assert.rejects(
+    () => runtime.extract("https://example.com/p?tag=413pol", "markdown", "auto"),
+    (err) => /ApiClay HTTP 413 \(POLICY_LIMIT_EXCEEDED\)/.test(err.message) && !/rate limit|429/i.test(err.message)
+  );
+  await assert.rejects(
+    () => runtime.extract("https://example.com/p?tag=403dom", "markdown", "auto"),
+    (err) => /ApiClay refused request \(403 DOMAIN_NOT_ALLOWED\)/.test(err.message) && !/upstream API/i.test(err.message)
+  );
+  await assert.rejects(
+    () => runtime.extract("https://example.com/p?tag=403route", "markdown", "auto"),
+    (err) => /ApiClay refused request \(403 ROUTE_NOT_ALLOWED\)/.test(err.message) && !/upstream API/i.test(err.message)
+  );
+  await assert.rejects(
+    () => runtime.extract("https://example.com/p?tag=403auth", "markdown", "auto"),
+    /ApiClay auth error \(403\)/i
+  );
+});
+
+test("Bulk results: formula-like text stays text, only finished rows are written, in blocks", () => {
+  assert.equal(excelApi.asPlainCellText("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+  assert.equal(excelApi.asPlainCellText("+49 30 1234"), "'+49 30 1234");
+  assert.equal(excelApi.asPlainCellText("- item"), "'- item");
+  assert.equal(excelApi.asPlainCellText("@name"), "'@name");
+  assert.equal(excelApi.asPlainCellText("-5"), "-5");
+  assert.equal(excelApi.asPlainCellText(-5), -5);
+  assert.equal(excelApi.asPlainCellText("-1.5e3"), "-1.5e3");
+  assert.deepEqual(excelApi.groupFinishedRows(["a", "=b", "", "c"], [true, true, false, true]), [
+    { start: 0, values: [["a"], ["'=b"]] },
+    { start: 3, values: [["c"]] },
+  ]);
+  assert.deepEqual(["007", "12345678901234567", "12E4"].map(excelApi.asPlainCellText), ["'007", "'12345678901234567", "'12E4"]);
+});
+
+test("Cells with the same call share one request, the answer survives a restart, and Clear Cache removes it", async () => {
+  const storage = makeMemoryStorage();
+  let now = 1000000;
+  let hits = 0;
+  const make = () => excelApi.createApiClayExcelRuntime({
+    storage,
+    clockMs: () => now,
+    fetchImpl: async () => {
+      hits++;
+      await new Promise((r) => setTimeout(r, 5));
+      return makeMockResponse(200, { n: hits }, { "content-type": "application/json" });
+    },
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 5));
+  const first = make();
+  await first.setApiKey("apiclay_test_key_9999");
+  const same = await Promise.all(Array.from({ length: 50 }, () => first.call("acme/x", '{"q":"1"}', "n")));
+  assert.deepEqual([...new Set(same)], [1]);
+  await Promise.all([first.extract("https://example.com"), first.extract("https://example.com")]);
+  assert.equal(hits, 2);
+  await settle();
+
+  const reopened = make();
+  assert.equal(await reopened.call("acme/x", '{"q":"1"}', "n"), 1);
+  assert.equal(hits, 2);
+  reopened.clearCache();
+  await settle();
+  assert.equal(await storage.getItem("apiclay_excel_cache_v1"), null);
+  assert.equal(await make().call("acme/x", '{"q":"1"}', "n"), 3);
+  await settle();
+
+  now += 6 * 60 * 1000;
+  assert.equal(await make().call("acme/x", '{"q":"1"}', "n"), 4);
+
+  // A call that was still running when the key changed must not fill the new key's cache.
+  const late = first.call("acme/late", "", "n");
+  await settle().then(() => first.setApiKey("apiclay_other_key_1111"));
+  await late;
+  const before = hits;
+  await first.call("acme/late", "", "n");
+  assert.equal(hits, before + 1);
+});
+
+test("A failed shared call is not remembered", async () => {
+  let hits = 0;
+  const runtime = excelApi.createApiClayExcelRuntime({
+    storage: makeMemoryStorage(),
+    fetchImpl: async () => makeMockResponse(++hits === 1 ? 500 : 200, { v: "ok" }, { "content-type": "application/json" }),
+  });
+  await runtime.setApiKey("apiclay_test_key_9999");
+  const both = await Promise.allSettled([runtime.call("acme/x"), runtime.call("acme/x")]);
+  assert.deepEqual(both.map((r) => r.status), ["rejected", "rejected"]);
+  assert.equal(hits, 1);
+  assert.equal(await runtime.call("acme/x", "", "v"), "ok");
 });

@@ -1,27 +1,29 @@
 # OS and editor artifacts
 .DS_Store
 Thumbs.db
-.vscode/*
-!.vscode/extensions.json
+.vscode/
 .idea/
 *.swp
 *.swo
 
-# Node, TypeScript, and Office Add-in build outputs
-node_modules/
-dist/
-build/
-coverage/
-*.tsbuildinfo
-*.tgz
-.office-addin-dev-certs/
-
 # Environment and secrets
 .env
 .env.*
-!.env.example
 *.pem
 *.key
 *.p12
 *.jks
 *.log
+credentials*.json
+client_secret*.json
+.npmrc
+.office-addin-dev-certs/
+
+# Node and test artifacts
+node_modules/
+coverage/
+*.tgz
+
+# Local AI and indexing tools
+.claude/
+graft/

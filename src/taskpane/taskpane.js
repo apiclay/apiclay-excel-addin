@@ -1,682 +1,459 @@
-/* global Office, Excel, ApiClayExcel */
+/* global Office, ApiClayExcel, ApiClayCells, ApiClayPicker, ApiClayTools */
 /**
- * ApiClay Excel Task Pane controller (runs inside SharedRuntime alongside functions.js).
+ * Task pane controller: the tabs, the API key, the proxy, and the lists of APIs, monitors and Client Apps.
+ * It runs in the Shared Runtime, next to functions.js.
  */
 (function () {
   "use strict";
 
-  var activeWebsetId = "";
-  var lastWebsetRun = null;
-
-  function setActiveWebsetId(id) {
-    activeWebsetId = String(id || "").trim();
-    var idInput = document.getElementById("webset-id-input");
-    if (idInput && idInput.value.trim() !== activeWebsetId) {
-      idInput.value = activeWebsetId;
-    }
-    var controls = document.getElementById("webset-controls");
-    if (controls) {
-      controls.style.display = activeWebsetId ? "flex" : "none";
-    }
+  function byId(id) {
+    return document.getElementById(id);
   }
 
   function setStatus(id, ok, message) {
-    var el = document.getElementById(id);
-    if (!el) return;
+    var el = byId(id);
     el.className = "status " + (ok ? "ok" : "err");
     el.textContent = String(message || "");
   }
 
-  function clearNode(node) {
-    while (node && node.firstChild) {
-      node.removeChild(node.firstChild);
-    }
+  function wordsOf(err) {
+    return err && err.message ? err.message : String(err);
+  }
+
+  /** A button that shows a loading sign and cannot be pressed twice while its work runs. */
+  function onPress(button, statusId, job) {
+    button.addEventListener("click", async function () {
+      button.disabled = true;
+      button.setAttribute("aria-busy", "true");
+      try {
+        await job();
+      } catch (err) {
+        setStatus(statusId, false, wordsOf(err));
+      } finally {
+        button.disabled = false;
+        button.removeAttribute("aria-busy");
+      }
+    });
+  }
+
+  // Office add-ins cannot open a "Are you sure?" window, so the same button has to be pressed twice.
+  var CONFIRM_MS = 10000;
+  var waitingConfirm = { what: "", until: 0 };
+
+  function pressedTwice(what, statusId, message) {
+    var confirmed = waitingConfirm.what === what && Date.now() < waitingConfirm.until;
+    waitingConfirm = confirmed ? { what: "", until: 0 } : { what: what, until: Date.now() + CONFIRM_MS };
+    if (!confirmed) setStatus(statusId, false, message);
+    return confirmed;
+  }
+
+  function make(tag, className, text) {
+    var node = document.createElement(tag);
+    node.className = className;
+    node.textContent = text || "";
+    return node;
+  }
+
+  function smallButton(text, statusId, job) {
+    var button = make("button", "secondary", text);
+    button.type = "button";
+    onPress(button, statusId, job);
+    return button;
+  }
+
+  function resultItem(title, meta, buttons) {
+    var item = make("div", "result-item");
+    var row = make("div", "row");
+    row.append.apply(row, buttons);
+    item.append(make("div", "result-title", title), make("div", "result-meta", meta), row);
+    return item;
+  }
+
+  // -- Tabs -------------------------------------------------------------------
+
+  function openTab(name) {
+    document.querySelectorAll(".tab-btn").forEach(function (button) {
+      var isOpen = button.dataset.tab === name;
+      button.classList.toggle("active", isOpen);
+      button.setAttribute("aria-selected", String(isOpen));
+      button.tabIndex = isOpen ? 0 : -1;
+      byId("tab-" + button.dataset.tab).classList.toggle("active", isOpen);
+    });
+    ApiClayTools.opened(name);
+  }
+
+  // -- Account and proxy ------------------------------------------------------
+
+  function showPill(ok, words) {
+    byId("status-pill").className = "pill " + (ok ? "pill-ok" : "pill-warn");
+    byId("status-pill").textContent = words;
+  }
+
+  /** A saved key can be deleted or replaced later. Only ApiClay's answer tells if it still works. */
+  function showKeyAccepted(yes) {
+    if (document.body.classList.contains("no-key")) return;
+    showPill(yes, yes ? "Key Connected" : "Key refused");
+    byId("key-refused").hidden = yes;
   }
 
   async function refreshAccountOverview() {
-    var balanceEl = document.getElementById("balance-info");
-    var pricingEl = document.getElementById("pricing-info");
     try {
-      var acct = await ApiClayExcel.getAccountStatus("UTC", false);
-      var spent = acct && acct.totals && acct.totals.net_spent_30d !== undefined ? acct.totals.net_spent_30d : 0;
-      balanceEl.textContent = "Balance: " + String(acct && acct.balance !== undefined ? acct.balance : 0) + " cr (30d net: " + String(spent) + " cr)";
-    } catch (_) {
-      balanceEl.textContent = "";
+      ApiClayTools.showBalance(await ApiClayExcel.getAccountStatus());
+      showKeyAccepted(true);
+    } catch (err) {
+      byId("balance-info").textContent = "The balance could not be loaded.";
+      if (String(err && err.message).indexOf("ApiClay auth error") === 0) showKeyAccepted(false);
     }
     try {
       var pricing = await ApiClayExcel.getPricingCatalog();
       if (pricing && pricing.available) {
-        pricingEl.textContent = "Browser render fee: " + String(pricing.browser_render_fee || 0) + " cr | Proxy pools: " + String(Array.isArray(pricing.options) ? pricing.options.length : 0);
+        byId("pricing-info").textContent = "Browser render fee: " + String(pricing.browser_render_fee || 0) + " cr | Proxy pools: " + String(Array.isArray(pricing.options) ? pricing.options.length : 0);
       }
     } catch (_) {
-      pricingEl.textContent = "";
+      byId("pricing-info").textContent = "";
     }
   }
 
   function toggleWebsetModeFields(mode) {
-    var isExtract = mode === "extract";
-    var routeBox = document.getElementById("webset-route-fields");
-    var extractBox = document.getElementById("webset-extract-fields");
-    if (routeBox) routeBox.style.display = isExtract ? "none" : "block";
-    if (extractBox) extractBox.style.display = isExtract ? "block" : "none";
+    byId("webset-route-fields").hidden = mode === "extract";
+    byId("webset-extract-fields").hidden = mode !== "extract";
   }
 
   function toggleProxyModeFields(mode) {
-    var isOwn = mode === "own";
-    var apiBox = document.getElementById("proxy-apiclay-fields");
-    var ownBox = document.getElementById("proxy-own-fields");
-    if (apiBox) apiBox.style.display = isOwn ? "none" : "block";
-    if (ownBox) ownBox.style.display = isOwn ? "block" : "none";
+    byId("proxy-apiclay-fields").hidden = mode === "own";
+    byId("proxy-own-fields").hidden = mode !== "own";
   }
 
   function applyProxySummary(summary) {
-    if (!summary) return;
-    var mode = summary.mode === "own" ? "own" : "apiclay";
-    var modeEl = document.getElementById("proxy-mode");
-    if (modeEl) modeEl.value = mode;
-    toggleProxyModeFields(mode);
-    if (mode === "own") {
-      document.getElementById("proxy-host").value = summary.hostname || "";
-      document.getElementById("proxy-user").value = summary.username || "";
-      document.getElementById("proxy-pass").value = "";
-      var clearPassEl = document.getElementById("proxy-clear-pass");
-      if (clearPassEl) clearPassEl.checked = false;
-      var hintEl = document.getElementById("proxy-pass-hint");
-      if (hintEl) {
-        hintEl.textContent = summary.passwordSet
-          ? "A proxy password is saved locally. Leave blank to keep it for the same host."
-          : "Stored locally in Office storage and never shown back.";
-      }
-    } else {
-      var poolEl = document.getElementById("proxy-pool");
-      var poolVal = summary.poolType || "residential";
-      if (poolEl) {
-        var exists = false;
-        for (var i = 0; i < poolEl.options.length; i++) {
-          if (poolEl.options[i].value === poolVal) { exists = true; break; }
-        }
-        if (!exists) {
-          var opt = document.createElement("option");
-          opt.value = poolVal;
-          opt.textContent = poolVal;
-          poolEl.appendChild(opt);
-        }
-        poolEl.value = poolVal;
-      }
-      document.getElementById("proxy-country").value = summary.country || "US";
-      document.getElementById("proxy-cap").value = String(summary.capBytes || 2000000);
+    byId("proxy-mode").value = summary.mode;
+    toggleProxyModeFields(summary.mode);
+    if (summary.mode === "own") {
+      byId("proxy-host").value = summary.hostname;
+      byId("proxy-user").value = summary.username;
+      byId("proxy-pass").value = "";
+      byId("proxy-clear-pass").checked = false;
+      byId("proxy-pass-hint").textContent = summary.passwordSet
+        ? "A proxy password is saved locally. Leave blank to keep it for the same host."
+        : "Stored locally in Office storage and never shown back.";
+      return;
     }
-  }
-
-  function formatShortIso(epochSeconds) {
-    var iso = ApiClayExcel.formatIsoTimestamp(epochSeconds);
-    return iso ? iso.replace("T", " ").slice(0, 16) + " UTC" : "never";
+    var pool = byId("proxy-pool");
+    pool.value = summary.poolType;
+    if (pool.value !== summary.poolType) {
+      // A pool that ApiClay added later is kept as it was saved.
+      pool.add(new Option(summary.poolType, summary.poolType, true, true));
+    }
+    byId("proxy-country").value = summary.country;
+    byId("proxy-cap").value = String(summary.capBytes);
   }
 
   async function refreshStatus() {
     var status = await ApiClayExcel.getApiKeyStatus();
-    var pill = document.getElementById("status-pill");
-    var masked = document.getElementById("masked-key");
-    var cacheInfo = document.getElementById("cache-info");
-
-    if (status.configured) {
-      pill.className = "pill pill-ok";
-      pill.textContent = "Key Connected";
-      masked.textContent = "Active key: " + status.maskedKey;
-      refreshAccountOverview();
-    } else {
-      pill.className = "pill pill-warn";
-      pill.textContent = "Key Required";
-      masked.textContent = "No API key configured.";
-      document.getElementById("balance-info").textContent = "";
-      document.getElementById("pricing-info").textContent = "";
-    }
-    if (status.proxySummary) {
-      applyProxySummary(status.proxySummary);
-    }
+    showPill(status.configured, status.configured ? "Key Connected" : "Key Required");
+    byId("key-refused").hidden = true;
+    byId("masked-key").textContent = status.configured ? "Active key: " + status.maskedKey : "No API key configured.";
+    ApiClayTools.connected(status.configured);
+    if (status.configured) refreshAccountOverview();
+    else byId("pricing-info").textContent = "";
+    applyProxySummary(status.proxySummary);
 
     var stats = ApiClayExcel.getCacheStats();
-    cacheInfo.textContent = "Cached responses: " + stats.entries + " / " + stats.maxEntries + " (TTL " + stats.ttlSeconds + "s)";
+    byId("cache-info").textContent = "Cached responses: " + stats.entries + " / " + stats.maxEntries + " (TTL " + stats.ttlSeconds + "s)";
+    return status.configured;
   }
 
-  async function insertFormulaIntoSelectedCell(formula, statusId) {
-    if (typeof Excel === "undefined" || typeof Excel.run !== "function") {
-      setStatus(statusId || "search-msg", true, "Formula: " + formula);
-      return;
+  // -- Discover ---------------------------------------------------------------
+
+  /** Writes a formula in the selected cell. A filled cell needs a second press. */
+  async function insertFormula(what, statusId, insert) {
+    var done = await insert(false);
+    if (done.filled) {
+      if (!pressedTwice("insert " + what, statusId, "The selected cell is filled. Press the same button again within 10 seconds to replace it.")) return;
+      done = await insert(true);
     }
-    await Excel.run(async function (context) {
-      var range = context.workbook.getSelectedRange();
-      range.formulas = [[formula]];
-      await context.sync();
-    });
-    setStatus(statusId || "search-msg", true, "Inserted formula into selected cell.");
+    setStatus(statusId, true, "Inserted " + done.formula + " in " + done.cell + ".");
+  }
+
+  /** Uses the API's own example for the inputs. The route also goes in the form, to change the inputs there. */
+  async function insertCall(vendor) {
+    var described = await ApiClayExcel.describeApi(vendor);
+    var route = (described.routes || []).filter(function (one) { return one.method === "GET" && one.kind !== "swagger"; })[0];
+    if (!route) throw new Error("This API has no GET route for a formula. Choose its route in \"1. Choose an API\" instead.");
+    var form = ApiClayTools.chooseRoute(described, route);
+    var missing = form.inputs.filter(function (one) { return one.required && !one.value; }).map(function (one) { return one.name; });
+    if (missing.length) {
+      throw new Error("The route is now in \"1. Choose an API\". Fill in " + missing.join(", ") + " there, then insert the formula.");
+    }
+    await insertFormula("CALL " + vendor, "search-msg", function (replace) { return ApiClayCells.insertCallFormulas(form, [], replace); });
   }
 
   function renderSearchResults(rows) {
-    var container = document.getElementById("search-results");
-    clearNode(container);
-    if (!Array.isArray(rows) || rows.length <= 1) {
-      setStatus("search-msg", true, "No matching APIs found.");
-      return;
-    }
-    setStatus("search-msg", true, "Found " + (rows.length - 1) + " API(s) (0 credits used).");
-    for (var i = 1; i < rows.length; i++) {
-      var row = rows[i];
-      var vendor = String(row[0] || "");
-      var title = String(row[1] || vendor);
-      var category = String(row[2] || "General");
-      var datasource = String(row[3] || "");
-      var credits = row[4] !== "" ? String(row[4]) + " cr/call" : "trial/credits";
-
-      var card = document.createElement("div");
-      card.className = "result-item";
-
-      var titleEl = document.createElement("div");
-      titleEl.className = "result-title";
-      titleEl.textContent = title + " (" + vendor + ")";
-
-      var metaEl = document.createElement("div");
-      metaEl.className = "result-meta";
-      metaEl.textContent = category + " | " + datasource + " | " + credits;
-
-      var actions = document.createElement("div");
-      actions.className = "row";
-
-      var callBtn = document.createElement("button");
-      callBtn.type = "button";
-      callBtn.className = "secondary";
-      callBtn.textContent = "Insert CALL";
-      callBtn.addEventListener("click", (function (v) {
-        return function () {
-          var safeVendor = v.replace(/"/g, '""');
-          insertFormulaIntoSelectedCell('=APICLAY.CALL("' + safeVendor + '/<route>", "{}")', "search-msg").catch(function (err) {
-            setStatus("search-msg", false, err && err.message ? err.message : String(err));
+    var items = rows.slice(1).map(function (row) {
+      var vendor = row[0];
+      return resultItem((row[1] || vendor) + " (" + vendor + ")", [row[2] || "General", row[3], row[4] !== "" ? row[4] + " cr/call" : "trial/credits"].join(" | "), [
+        smallButton("Insert CALL", "search-msg", function () { return insertCall(vendor); }),
+        smallButton("Insert DESCRIBE", "search-msg", function () {
+          return insertFormula("DESCRIBE " + vendor, "search-msg", function (replace) {
+            return ApiClayCells.insertFormula("=APICLAY.DESCRIBE(\"" + vendor.replace(/"/g, "\"\"") + "\")", replace);
           });
-        };
-      })(vendor));
-
-      var descBtn = document.createElement("button");
-      descBtn.type = "button";
-      descBtn.className = "secondary";
-      descBtn.textContent = "Insert DESCRIBE";
-      descBtn.addEventListener("click", (function (v) {
-        return function () {
-          var safeVendor = v.replace(/"/g, '""');
-          insertFormulaIntoSelectedCell('=APICLAY.DESCRIBE("' + safeVendor + '")', "search-msg").catch(function (err) {
-            setStatus("search-msg", false, err && err.message ? err.message : String(err));
-          });
-        };
-      })(vendor));
-
-      actions.appendChild(callBtn);
-      actions.appendChild(descBtn);
-      card.appendChild(titleEl);
-      card.appendChild(metaEl);
-      card.appendChild(actions);
-      container.appendChild(card);
-    }
-  }
-
-  function renderMonitors(data) {
-    var container = document.getElementById("monitors-list");
-    clearNode(container);
-    var monitors = data && Array.isArray(data.monitors) ? data.monitors : [];
-    if (monitors.length === 0) {
-      setStatus("monitors-msg", true, "No monitors configured on this account.");
-      return;
-    }
-    setStatus("monitors-msg", true, "Loaded " + monitors.length + " monitor(s).");
-    for (var i = 0; i < monitors.length; i++) {
-      var mon = monitors[i] || {};
-      var monId = String(mon.monitor_id || mon.id || "");
-      var card = document.createElement("div");
-      card.className = "result-item";
-
-      var titleEl = document.createElement("div");
-      titleEl.className = "result-title";
-      titleEl.textContent = String(mon.name || monId);
-
-      var lastRun = mon.state && mon.state.last_run_at ? formatShortIso(mon.state.last_run_at) : "never";
-      var metaEl = document.createElement("div");
-      metaEl.className = "result-meta";
-      metaEl.textContent = monId + " | " + (mon.active ? "Active" : "Paused") + " | Last run: " + lastRun;
-
-      var btnRow = document.createElement("div");
-      btnRow.className = "row";
-
-      var runBtn = document.createElement("button");
-      runBtn.type = "button";
-      runBtn.className = "secondary";
-      runBtn.textContent = "Run Now";
-      runBtn.addEventListener("click", (function (id) {
-        return async function () {
-          try {
-            setStatus("monitors-msg", true, "Running monitor " + id + "...");
-            await ApiClayExcel.runMonitor(id);
-            setStatus("monitors-msg", true, "Monitor " + id + " ran.");
-            var refreshed = await ApiClayExcel.listMonitors();
-            renderMonitors(refreshed);
-          } catch (err) {
-            setStatus("monitors-msg", false, err && err.message ? err.message : String(err));
-          }
-        };
-      })(monId));
-
-      var toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = "secondary";
-      toggleBtn.textContent = mon.active ? "Pause" : "Resume";
-      toggleBtn.addEventListener("click", (function (id, nextActive) {
-        return async function () {
-          try {
-            setStatus("monitors-msg", true, (nextActive ? "Resuming " : "Pausing ") + id + "...");
-            await ApiClayExcel.setMonitorActive(id, nextActive);
-            var refreshed = await ApiClayExcel.listMonitors();
-            renderMonitors(refreshed);
-            setStatus("monitors-msg", true, (nextActive ? "Resumed " : "Paused ") + id + ".");
-          } catch (err) {
-            setStatus("monitors-msg", false, err && err.message ? err.message : String(err));
-          }
-        };
-      })(monId, !mon.active));
-
-      btnRow.appendChild(runBtn);
-      btnRow.appendChild(toggleBtn);
-      card.appendChild(titleEl);
-      card.appendChild(metaEl);
-      card.appendChild(btnRow);
-      container.appendChild(card);
-    }
-  }
-
-  function renderClientApps(data) {
-    var container = document.getElementById("apps-list");
-    clearNode(container);
-    var apps = data && Array.isArray(data.apps) ? data.apps : [];
-    if (apps.length === 0) {
-      setStatus("apps-msg", true, "No Client Apps found on this account.");
-      return;
-    }
-    setStatus("apps-msg", true, "Loaded " + apps.length + " Client App(s) (0 credits).");
-    for (var i = 0; i < apps.length; i++) {
-      var app = apps[i] || {};
-      var card = document.createElement("div");
-      card.className = "result-item";
-
-      var titleEl = document.createElement("div");
-      titleEl.className = "result-title";
-      titleEl.textContent = String(app.name || app.app_id || "") + " (" + String(app.platform || "web") + ")";
-
-      var metaEl = document.createElement("div");
-      metaEl.className = "result-meta";
-      metaEl.textContent = String(app.app_id || "") + " | " + (app.paused ? "Paused" : "Active");
-
-      var toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = "secondary";
-      toggleBtn.textContent = app.paused ? "Resume" : "Pause";
-      toggleBtn.addEventListener("click", (function (targetId, nextPaused) {
-        return async function () {
-          try {
-            setStatus("apps-msg", true, "Updating " + targetId + "...");
-            await ApiClayExcel.updateClientApp({ appId: targetId, paused: nextPaused });
-            var updated = await ApiClayExcel.listClientApps({});
-            renderClientApps(updated);
-          } catch (err) {
-            setStatus("apps-msg", false, err && err.message ? err.message : String(err));
-          }
-        };
-      })(String(app.app_id || ""), !app.paused));
-
-      card.appendChild(titleEl);
-      card.appendChild(metaEl);
-      card.appendChild(toggleBtn);
-      container.appendChild(card);
-    }
-  }
-
-  async function writeWebsetOutputsToTarget(targetCtx, summary) {
-    if (!targetCtx || !targetCtx.sheetName || !targetCtx.address) return 0;
-    if (!summary || !Array.isArray(summary.outputs) || summary.outputs.length === 0) return 0;
-    var writtenFlags = Array.isArray(summary.written) ? summary.written : [];
-    var wroteCount = 0;
-    for (var w = 0; w < writtenFlags.length; w++) {
-      if (writtenFlags[w]) wroteCount++;
-    }
-    if (wroteCount === 0) return 0;
-
-    var rawAddr = String(targetCtx.address || "");
-    var bangIdx = rawAddr.lastIndexOf("!");
-    var localAddr = bangIdx >= 0 ? rawAddr.slice(bangIdx + 1) : rawAddr;
-    if (!localAddr) return 0;
-
-    await Excel.run(async function (context) {
-      var sheet = context.workbook.worksheets.getItem(targetCtx.sheetName);
-      var outRange = sheet.getRange(localAddr).getColumn(0).getOffsetRange(0, 1);
-      outRange.load("values");
-      await context.sync();
-
-      var existingVals = Array.isArray(outRange.values) ? outRange.values : [];
-      var merged = [];
-      for (var i = 0; i < summary.outputs.length; i++) {
-        if (writtenFlags[i]) {
-          merged.push([summary.outputs[i]]);
-        } else {
-          var prevVal = existingVals[i] && existingVals[i].length > 0 ? existingVals[i][0] : "";
-          merged.push([prevVal]);
-        }
-      }
-      outRange.values = merged;
-      await context.sync();
+        }),
+      ]);
     });
-    return wroteCount;
+    byId("search-results").replaceChildren.apply(byId("search-results"), items);
+    setStatus("search-msg", true, items.length ? "Found " + items.length + " API(s) (0 credits used)." : "No matching APIs found.");
+  }
+
+  // -- Monitors and Client Apps -----------------------------------------------
+
+  async function loadMonitors(message) {
+    ApiClayTools.waitIn("monitors-list");
+    var monitors = [];
+    try {
+      monitors = (await ApiClayExcel.listMonitors()).monitors || [];
+    } finally {
+      byId("monitors-list").replaceChildren();
+    }
+    setStatus("monitors-msg", true, message || (monitors.length ? "Loaded " + monitors.length + " monitor(s)." : "No monitors configured on this account."));
+    monitors.forEach(function (monitor) {
+      var id = String(monitor.monitor_id || "");
+      var lastRun = ApiClayExcel.formatIsoTimestamp(monitor.state && monitor.state.last_run_at);
+      var item = resultItem(
+        String(monitor.name || id),
+        id + " | " + (monitor.active ? "Active" : "Paused") + " | Last run: " + (lastRun ? lastRun.replace("T", " ").slice(0, 16) + " UTC" : "never"),
+        [
+          smallButton("Run Now", "monitors-msg", async function () {
+            await ApiClayExcel.runMonitor(id);
+            await loadMonitors("Monitor " + id + " ran.");
+            refreshAccountOverview();
+          }),
+          smallButton(monitor.active ? "Pause" : "Resume", "monitors-msg", async function () {
+            await ApiClayExcel.setMonitorActive(id, !monitor.active);
+            await loadMonitors((monitor.active ? "Paused " : "Resumed ") + id + ".");
+          }),
+        ]
+      );
+      ApiClayTools.addMonitorTools(item, item.querySelector(".row"), id, function () { return loadMonitors("Deleted " + id + "."); });
+      byId("monitors-list").append(item);
+    });
+  }
+
+  async function loadClientApps() {
+    ApiClayTools.waitIn("apps-list");
+    var apps = [];
+    try {
+      apps = (await ApiClayExcel.listClientApps()).apps || [];
+    } finally {
+      byId("apps-list").replaceChildren();
+    }
+    setStatus("apps-msg", true, apps.length ? "Loaded " + apps.length + " Client App(s) (0 credits)." : "No Client Apps found on this account.");
+    byId("apps-list").append.apply(byId("apps-list"), apps.map(function (app) {
+      var id = String(app.app_id || "");
+      return resultItem(String(app.name || id) + " (" + String(app.platform || "web") + ")", id + " | " + (app.paused ? "Paused" : "Active"), [
+        smallButton(app.paused ? "Resume" : "Pause", "apps-msg", async function () {
+          await ApiClayExcel.setClientAppPaused(id, !app.paused);
+          await loadClientApps();
+        }),
+      ]);
+    }));
+  }
+
+  // -- Websets ----------------------------------------------------------------
+
+  function websetId() {
+    var id = byId("webset-id-input").value.trim();
+    if (!id) throw new Error("Enter or run a Webset ID first.");
+    return id;
+  }
+
+  function showWebset(id) {
+    byId("webset-id-input").value = id;
+    byId("webset-controls").hidden = !id;
+  }
+
+  function websetWords(id, status, ok, failed, skipped, spent) {
+    return "Webset " + id + " (" + status + "): " + ok + " succeeded, " + failed + " failed, " + skipped + " skipped" +
+      (spent === undefined ? "" : " | Credits spent: " + spent) + ".";
   }
 
   async function runWebsetFromSelection() {
-    if (typeof Excel === "undefined" || typeof Excel.run !== "function") {
-      setStatus("webset-msg", false, "Open this taskpane inside Microsoft Excel to enrich selected cells.");
+    setStatus("webset-msg", true, "Reading selection and creating Webset job...");
+    var selected = await ApiClayCells.readSelectedColumn();
+    if (selected.filled && !pressedTwice("enrich " + JSON.stringify(selected.job), "webset-msg", "The next column has " + selected.filled + " filled cell(s). Press the same button again within 10 seconds to replace them.")) {
       return;
     }
-    setStatus("webset-msg", true, "Reading selection and creating Webset job...");
-    var inputValues = [];
-    var existingOutputs = [];
-    var capturedSheetName = "";
-    var capturedAddress = "";
-    await Excel.run(async function (context) {
-      var range = context.workbook.getSelectedRange();
-      var inputCol = range.getColumn(0);
-      var outCol = inputCol.getOffsetRange(0, 1);
-      inputCol.load(["values", "address"]);
-      inputCol.worksheet.load("name");
-      outCol.load("values");
-      await context.sync();
-      capturedSheetName = inputCol.worksheet.name;
-      capturedAddress = inputCol.address;
-      for (var i = 0; i < inputCol.values.length; i++) {
-        inputValues.push(inputCol.values[i][0]);
-        existingOutputs.push(outCol.values && outCol.values[i] ? outCol.values[i][0] : "");
-      }
-    });
-
-    var capRaw = document.getElementById("webset-cap").value;
-    var mode = document.getElementById("webset-mode").value;
-    var fieldPath = document.getElementById("webset-field").value;
+    var cap = byId("webset-cap").value;
+    var job = Object.assign(selected.job, { mode: byId("webset-mode").value, fieldPaths: [byId("webset-field").value] });
     var summary = await ApiClayExcel.enrichValuesWithWebset({
-      values: inputValues,
-      existingOutputs: existingOutputs,
-      mode: mode,
-      route: document.getElementById("webset-route").value,
-      paramName: document.getElementById("webset-param").value,
-      fieldPath: fieldPath,
-      format: document.getElementById("webset-format").value,
-      renderMode: document.getElementById("webset-render").value,
-      maxCostCredits: capRaw ? Number(capRaw) : "",
+      values: selected.values,
+      mode: job.mode,
+      route: byId("webset-route").value,
+      paramName: byId("webset-param").value,
+      fieldPath: job.fieldPaths[0],
+      format: byId("webset-format").value,
+      renderMode: byId("webset-render").value,
+      maxCostCredits: cap ? Number(cap) : "",
+      onCreated: async function (id, valueIndices) {
+        showWebset(id);
+        job = await ApiClayCells.rememberColumnJob(id, job, valueIndices);
+      },
     });
-
-    if (summary.websetId) {
-      setActiveWebsetId(summary.websetId);
-      lastWebsetRun = {
-        websetId: summary.websetId,
-        sheetName: capturedSheetName,
-        address: capturedAddress,
-        rowCount: inputValues.length,
-        valueIndices: summary.valueIndices || [],
-        mode: mode,
-        fieldPath: fieldPath,
-      };
+    if (!summary.websetId) throw new Error("The selected cells are empty.");
+    var words = websetWords(summary.websetId, summary.status, summary.succeeded, summary.failed, summary.skipped, summary.spentCredits);
+    if (summary.status === "running" || summary.status === "queued") {
+      words += " Still running in background; click Check Status / Write Completed Rows once finished.";
+    } else if ((await ApiClayCells.writeSummary(job, summary, false)).moved) {
+      words += " The input cells changed since the start, so nothing was written. Click Check Status / Write Completed Rows to decide.";
     }
-    var wroteCount = await writeWebsetOutputsToTarget(lastWebsetRun, summary);
-    var spendPart = summary.spentCredits !== undefined ? (" | Credits spent: " + summary.spentCredits) : "";
-    var tailNote = wroteCount === 0 && (summary.status === "running" || summary.status === "queued")
-      ? " Still running in background; click Check Status / Write Completed Rows once finished."
-      : "";
-    setStatus("webset-msg", summary.failed === 0, "Webset " + summary.websetId + " (" + summary.status + "): " + summary.succeeded + " succeeded, " + summary.failed + " failed, " + summary.skipped + " skipped" + spendPart + "." + tailNote);
+    setStatus("webset-msg", summary.failed === 0, words);
     refreshAccountOverview();
   }
 
   async function checkAndWriteWebset() {
-    var idInput = document.getElementById("webset-id-input");
-    var targetId = String((idInput && idInput.value) || activeWebsetId || "").trim();
-    if (!targetId) {
-      setStatus("webset-msg", false, "Enter or run a Webset ID first.");
-      return;
+    var id = websetId();
+    setStatus("webset-msg", true, "Checking status for Webset " + id + "...");
+    var got = await ApiClayExcel.getWebsetStatus(id);
+    var detail = got.webset || got;
+    var counts = detail.counts || {};
+    var words = websetWords(id, detail.status, counts.ok || 0, counts.failed || 0, counts.skipped || 0, detail.spent_credits);
+    var done = await ApiClayCells.writeJob(id, false);
+    if (done && done.moved) {
+      if (!pressedTwice("write " + id, "webset-msg", "The input cells changed since the start, for example by sorting. Press the same button again within 10 seconds to write anyway.")) return;
+      done = await ApiClayCells.writeJob(id, true);
     }
-    setActiveWebsetId(targetId);
-    setStatus("webset-msg", true, "Checking status for Webset " + targetId + "...");
-    var hasMatchingTarget = lastWebsetRun && lastWebsetRun.websetId === targetId;
-    var summary;
-    var wroteCount = 0;
-    if (hasMatchingTarget) {
-      summary = await ApiClayExcel.fetchWebsetCompletedRows({
-        websetId: targetId,
-        mode: lastWebsetRun.mode,
-        fieldPath: lastWebsetRun.fieldPath,
-        rowCount: lastWebsetRun.rowCount,
-        valueIndices: lastWebsetRun.valueIndices,
-      });
-      if (typeof Excel !== "undefined" && typeof Excel.run === "function") {
-        wroteCount = await writeWebsetOutputsToTarget(lastWebsetRun, summary);
-      }
-    } else {
-      var polled = await ApiClayExcel.getWebsetStatus(targetId);
-      var detail = (polled && polled.webset) || polled || {};
-      var counts = detail.counts || {};
-      var okCount = counts.ok !== undefined ? counts.ok : (counts.succeeded || 0);
-      summary = {
-        websetId: targetId,
-        status: String(detail.status || "running"),
-        processed: Number(counts.done !== undefined ? counts.done : (Number(okCount) + Number(counts.failed || 0) + Number(counts.skipped || 0))),
-        succeeded: Number(okCount || 0),
-        failed: Number(counts.failed || 0),
-        skipped: Number(counts.skipped || 0),
-        spentCredits: detail.spent_credits !== undefined ? detail.spent_credits : 0,
-      };
-    }
-    var msg = "Webset " + targetId + " (" + summary.status + "): " + summary.succeeded + " succeeded, " + summary.failed + " failed, " + summary.skipped + " skipped";
-    if (wroteCount > 0) {
-      msg += " | Wrote " + wroteCount + " row(s) to " + lastWebsetRun.sheetName + ".";
-    } else if (!hasMatchingTarget) {
-      msg += ". Use Export CSV or Export JSONL to download all results.";
-    }
-    setStatus("webset-msg", summary.failed === 0, msg);
+    if (!done) words += " This workbook does not know its rows. Use Export CSV or Export JSONL to download all results.";
+    else if (done.wroteRows) words += " Wrote " + done.wroteRows + " row(s).";
+    setStatus("webset-msg", !counts.failed, words);
     refreshAccountOverview();
   }
 
+  async function controlWebset(action) {
+    var id = websetId();
+    if (action === "cancel" && !pressedTwice("cancel " + id, "webset-msg", "Press the same button again within 10 seconds to cancel Webset " + id + ". Pending rows will be skipped and this cannot be undone.")) {
+      return;
+    }
+    var cap = byId("webset-cap").value.trim();
+    await ApiClayExcel.controlWebset(id, action, action === "resume" && cap ? { maxCostCredits: cap } : {});
+    setStatus("webset-msg", true, "Webset " + id + ": " + action + " sent.");
+  }
+
+  async function exportWebset(format, name) {
+    var got = await (format === "csv" ? ApiClayExcel.exportWebsetCsv : ApiClayExcel.exportWebsetJsonl)(websetId());
+    if (!got || !/^https:\/\//.test(got.url || "")) {
+      setStatus("webset-msg", true, "Export is still building; retry shortly.");
+      return;
+    }
+    setStatus("webset-msg", true, "");
+    var link = make("a", "", "Download the " + name + " file");
+    link.href = got.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    byId("webset-msg").append(link);
+  }
+
+  async function deleteWebset() {
+    var id = websetId();
+    if (!pressedTwice("delete " + id, "webset-msg", "Press the same button again within 10 seconds to delete Webset " + id + ". Stored rows will be permanently removed and this cannot be undone.")) {
+      return;
+    }
+    await ApiClayCells.deleteJob(id);
+    showWebset("");
+    setStatus("webset-msg", true, "Webset " + id + " deleted.");
+  }
+
+  // -- Start ------------------------------------------------------------------
+
   function bindEvents() {
-    document.getElementById("save-key").addEventListener("click", async function () {
-      try {
-        var input = document.getElementById("api-key");
-        await ApiClayExcel.setApiKey(input.value);
-        input.value = "";
-        await refreshStatus();
-        setStatus("key-msg", true, "API key saved to Office storage.");
-      } catch (err) {
-        setStatus("key-msg", false, err && err.message ? err.message : String(err));
-      }
+    document.querySelectorAll(".tab-btn").forEach(function (button) {
+      button.addEventListener("click", function () { openTab(button.dataset.tab); });
     });
 
-    document.getElementById("clear-key").addEventListener("click", async function () {
-      try {
-        await ApiClayExcel.clearApiKey();
-        await refreshStatus();
-        setStatus("key-msg", true, "API key removed.");
-      } catch (err) {
-        setStatus("key-msg", false, err && err.message ? err.message : String(err));
-      }
+    onPress(byId("save-key"), "key-msg", async function () {
+      await ApiClayExcel.setApiKey(byId("api-key").value);
+      ApiClayPicker.forget();
+      byId("api-key").value = "";
+      await refreshStatus();
+      setStatus("key-msg", true, "API key saved to Office storage.");
+    });
+    onPress(byId("clear-key"), "key-msg", async function () {
+      await ApiClayExcel.clearApiKey();
+      ApiClayPicker.forget();
+      await refreshStatus();
+      setStatus("key-msg", true, "API key removed.");
     });
 
-    document.getElementById("webset-mode").addEventListener("change", function (ev) {
-      toggleWebsetModeFields(ev.target.value);
+    byId("proxy-mode").addEventListener("change", function (ev) { toggleProxyModeFields(ev.target.value); });
+    onPress(byId("save-proxy"), "proxy-msg", async function () {
+      await ApiClayExcel.saveProxySettings(byId("proxy-mode").value === "own" ? {
+        mode: "own",
+        hostname: byId("proxy-host").value,
+        username: byId("proxy-user").value,
+        password: byId("proxy-pass").value,
+        clearPassword: byId("proxy-clear-pass").checked,
+      } : {
+        mode: "apiclay",
+        poolType: byId("proxy-pool").value,
+        country: byId("proxy-country").value,
+        capBytes: byId("proxy-cap").value,
+      });
+      await refreshStatus();
+      setStatus("proxy-msg", true, "Proxy settings saved.");
     });
-
-    document.getElementById("proxy-mode").addEventListener("change", function (ev) {
-      toggleProxyModeFields(ev.target.value);
-    });
-
-    document.getElementById("save-proxy").addEventListener("click", async function () {
-      try {
-        var mode = document.getElementById("proxy-mode").value;
-        var clearPassEl = document.getElementById("proxy-clear-pass");
-        var opts = mode === "own"
-          ? {
-              mode: "own",
-              hostname: document.getElementById("proxy-host").value,
-              username: document.getElementById("proxy-user").value,
-              password: document.getElementById("proxy-pass").value,
-              clearPassword: Boolean(clearPassEl && clearPassEl.checked),
-            }
-          : {
-              mode: "apiclay",
-              poolType: document.getElementById("proxy-pool").value,
-              country: document.getElementById("proxy-country").value,
-              capBytes: document.getElementById("proxy-cap").value,
-            };
-        await ApiClayExcel.saveProxySettings(opts);
-        await refreshStatus();
-        setStatus("proxy-msg", true, "Proxy settings saved.");
-      } catch (err) {
-        setStatus("proxy-msg", false, err && err.message ? err.message : String(err));
-      }
-    });
-
-    document.getElementById("clear-cache").addEventListener("click", async function () {
+    onPress(byId("clear-cache"), "proxy-msg", async function () {
       ApiClayExcel.clearCache();
       await refreshStatus();
       setStatus("proxy-msg", true, "Formula cache cleared.");
     });
 
-    document.getElementById("search-btn").addEventListener("click", async function () {
-      try {
-        var query = document.getElementById("search-query").value;
-        setStatus("search-msg", true, "Searching ApiClay marketplace...");
-        var rows = await ApiClayExcel.search(query, 10);
-        renderSearchResults(rows);
-      } catch (err) {
-        setStatus("search-msg", false, err && err.message ? err.message : String(err));
-      }
+    onPress(byId("search-btn"), "search-msg", async function () {
+      setStatus("search-msg", true, "Searching ApiClay marketplace...");
+      renderSearchResults(await ApiClayExcel.search(byId("search-query").value, 10));
     });
 
-    document.getElementById("run-webset-btn").addEventListener("click", function () {
-      runWebsetFromSelection().catch(function (err) {
-        setStatus("webset-msg", false, err && err.message ? err.message : String(err));
-      });
+    byId("webset-mode").addEventListener("change", function (ev) { toggleWebsetModeFields(ev.target.value); });
+    byId("webset-id-input").addEventListener("input", function (ev) { byId("webset-controls").hidden = !ev.target.value.trim(); });
+    onPress(byId("run-webset-btn"), "webset-msg", runWebsetFromSelection);
+    onPress(byId("check-webset-btn"), "webset-msg", checkAndWriteWebset);
+    ["pause", "resume", "cancel"].forEach(function (action) {
+      onPress(byId(action + "-webset-btn"), "webset-msg", function () { return controlWebset(action); });
     });
+    onPress(byId("export-webset-btn"), "webset-msg", function () { return exportWebset("csv", "CSV"); });
+    onPress(byId("export-webset-jsonl-btn"), "webset-msg", function () { return exportWebset("jsonl", "JSONL"); });
+    onPress(byId("delete-webset-btn"), "webset-msg", deleteWebset);
 
-    document.getElementById("webset-id-input").addEventListener("input", function (ev) {
-      setActiveWebsetId(ev.target.value);
-    });
-
-    document.getElementById("check-webset-btn").addEventListener("click", function () {
-      checkAndWriteWebset().catch(function (err) {
-        setStatus("webset-msg", false, err && err.message ? err.message : String(err));
-      });
-    });
-
-    function wireWebsetAction(btnId, act) {
-      document.getElementById(btnId).addEventListener("click", async function () {
-        var targetId = String(document.getElementById("webset-id-input").value || activeWebsetId || "").trim();
-        if (!targetId) return;
-        if (act === "cancel" && typeof window !== "undefined" && typeof window.confirm === "function") {
-          if (!window.confirm("Cancel Webset " + targetId + "? Pending rows will be skipped and this cannot be undone.")) {
-            return;
-          }
-        }
-        try {
-          var bodyObj = {};
-          if (act === "resume") {
-            var capVal = document.getElementById("webset-cap").value;
-            if (capVal && String(capVal).trim() !== "") {
-              bodyObj.maxCostCredits = Number(capVal);
-            }
-          }
-          await ApiClayExcel.controlWebset(targetId, act, bodyObj);
-          setStatus("webset-msg", true, "Webset " + targetId + ": " + act + " sent.");
-        } catch (err) {
-          setStatus("webset-msg", false, err && err.message ? err.message : String(err));
-        }
-      });
-    }
-    wireWebsetAction("pause-webset-btn", "pause");
-    wireWebsetAction("resume-webset-btn", "resume");
-    wireWebsetAction("cancel-webset-btn", "cancel");
-
-    document.getElementById("export-webset-btn").addEventListener("click", async function () {
-      var targetId = String(document.getElementById("webset-id-input").value || activeWebsetId || "").trim();
-      if (!targetId) return;
-      try {
-        var res = await ApiClayExcel.exportWebsetCsv(targetId);
-        setStatus("webset-msg", true, res && res.url ? ("CSV download URL: " + res.url) : "Export is still building; retry shortly.");
-      } catch (err) {
-        setStatus("webset-msg", false, err && err.message ? err.message : String(err));
-      }
-    });
-
-    document.getElementById("export-webset-jsonl-btn").addEventListener("click", async function () {
-      var targetId = String(document.getElementById("webset-id-input").value || activeWebsetId || "").trim();
-      if (!targetId) return;
-      try {
-        var res = await ApiClayExcel.exportWebsetJsonl(targetId);
-        setStatus("webset-msg", true, res && res.url ? ("JSONL download URL: " + res.url) : "Export is still building; retry shortly.");
-      } catch (err) {
-        setStatus("webset-msg", false, err && err.message ? err.message : String(err));
-      }
-    });
-
-    document.getElementById("delete-webset-btn").addEventListener("click", async function () {
-      var targetId = String(document.getElementById("webset-id-input").value || activeWebsetId || "").trim();
-      if (!targetId) return;
-      if (typeof window !== "undefined" && typeof window.confirm === "function") {
-        if (!window.confirm("Delete Webset " + targetId + "? Stored rows will be permanently removed and this cannot be undone.")) {
-          return;
-        }
-      }
-      try {
-        await ApiClayExcel.deleteWebset(targetId);
-        if (lastWebsetRun && lastWebsetRun.websetId === targetId) lastWebsetRun = null;
-        setActiveWebsetId("");
-        setStatus("webset-msg", true, "Webset " + targetId + " deleted.");
-      } catch (err) {
-        setStatus("webset-msg", false, err && err.message ? err.message : String(err));
-      }
-    });
-
-    document.getElementById("load-monitors-btn").addEventListener("click", async function () {
-      try {
-        setStatus("monitors-msg", true, "Loading monitors...");
-        var data = await ApiClayExcel.listMonitors();
-        renderMonitors(data);
-      } catch (err) {
-        setStatus("monitors-msg", false, err && err.message ? err.message : String(err));
-      }
-    });
-
-    document.getElementById("load-apps-btn").addEventListener("click", async function () {
-      try {
-        setStatus("apps-msg", true, "Loading Client Apps...");
-        var data = await ApiClayExcel.listClientApps({});
-        renderClientApps(data);
-      } catch (err) {
-        setStatus("apps-msg", false, err && err.message ? err.message : String(err));
-      }
-    });
-
-    document.getElementById("insert-apps-btn").addEventListener("click", function () {
-      insertFormulaIntoSelectedCell("=APICLAY.CLIENTAPPS()", "apps-msg").catch(function (err) {
-        setStatus("apps-msg", false, err && err.message ? err.message : String(err));
-      });
+    onPress(byId("load-monitors-btn"), "monitors-msg", function () { return loadMonitors(); });
+    onPress(byId("load-apps-btn"), "apps-msg", loadClientApps);
+    onPress(byId("insert-apps-btn"), "apps-msg", function () {
+      return insertFormula("CLIENTAPPS", "apps-msg", function (replace) { return ApiClayCells.insertFormula("=APICLAY.CLIENTAPPS()", replace); });
     });
   }
 
-  function boot() {
-    bindEvents();
-    refreshStatus().catch(function (err) {
-      setStatus("key-msg", false, err && err.message ? err.message : String(err));
+  /** Excel tells its theme to the panel, so the panel is dark only when Excel is. */
+  function followOfficeTheme() {
+    var theme = typeof Office !== "undefined" && Office.context && Office.context.officeTheme;
+    var color = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec((theme && theme.bodyBackgroundColor) || "");
+    var light = color ? (parseInt(color[1], 16) + parseInt(color[2], 16) + parseInt(color[3], 16)) / 3 : 255;
+    document.documentElement.classList.toggle("dark", light < 110);
+  }
+
+  async function boot() {
+    followOfficeTheme();
+    ApiClayTools.start({
+      refresh: refreshAccountOverview,
+      monitors: function () { byId("load-monitors-btn").click(); },
+      apps: function () { byId("load-apps-btn").click(); },
     });
+    bindEvents();
+    try {
+      openTab((await refreshStatus()) ? "call" : "setup");
+    } catch (err) {
+      openTab("setup");
+      setStatus("key-msg", false, wordsOf(err));
+    }
   }
 
   if (typeof Office !== "undefined" && typeof Office.onReady === "function") {
     Office.onReady(boot);
-  } else if (typeof document !== "undefined") {
+  } else {
     document.addEventListener("DOMContentLoaded", boot);
   }
 })();
