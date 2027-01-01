@@ -1019,9 +1019,11 @@ window.ApiClayTools = (function () {
       }
     },
     showBalance: function (account) {
-      var spent = account && account.totals && account.totals.net_spent_30d;
+      var spent = account && Array.isArray(account.days) ? account.days.reduce(function (sum, day) {
+        return sum + (Number(day.debit) || 0) - (Number(day.refund) || 0);
+      }, 0) : null;
       document.getElementById("balance-info").textContent = number((account && account.balance) || 0) + " credits" +
-        (spent === undefined || spent === null ? "" : ", " + number(spent) + " used in 30 days");
+        (spent === null ? "" : ", " + number(spent) + " used in 7 days");
     }
   };
 })();

@@ -161,7 +161,7 @@ test("Native /v1/websets bulk enrichment, /v1/account/status (=APICLAY.BALANCE),
     sleepMs: async () => {},
     fetchImpl: async (url, init) => {
       if (url.startsWith("https://api.apiclay.com/v1/account/status")) {
-        return makeMockResponse(200, { balance: 42.75, totals: { net_spent_30d: 3.1 } });
+        return makeMockResponse(200, { balance: 42.75, days: [{ date: "2026-12-01", debit: 3.5, refund: 0.4 }] });
       }
       if (url === "https://api.apiclay.com/v1/pricing/catalog") {
         return makeMockResponse(200, { available: true, browser_render_fee: 0.005, options: [{ type: "residential", country: "US", price_per_gb: 2.5 }] });
